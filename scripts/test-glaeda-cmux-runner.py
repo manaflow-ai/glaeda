@@ -102,6 +102,7 @@ os.environ["GLAEDA_RUNNER_GATE_TAILNET"] = "off"
 # turns it on with the load and the feed patched.
 os.environ["CMUX_CI_HOST_LOAD_CAP"] = "off"
 hook = load("glaeda_cmux_runner_hook", HOOK)
+REAL_LOAD_CAP_FETCH = hook.load_cap_fetch  # the real read: the load-cap tests patch it
 # The controller's authenticated GitHub read (controller_github_read) is tried before every public GitHub read. Tests
 # never reach a real controller: by default it cannot answer, so each read falls back as before; the tests of that
 # route put the real function back (REAL_CONTROLLER_READ).
@@ -10575,6 +10576,61 @@ class HostLoadCapTest(unittest.TestCase):
         self.assertEqual(hook.runner_host("cmux10s-mac-mini-glaeda-3"), "cmux10s-mac-mini")
         self.assertEqual(hook.runner_host("cmux7s-mac-mini-glaeda"), "cmux7s-mac-mini")
         self.assertIsNone(hook.runner_host("GitHub Actions 1001030217"))
+
+    def test_one_mini_reads_the_feed_once_at_a_time(self) -> None:
+        """2026-11-28: every runner's gate on a mini read /v1/github/actions?recent=600 itself whenever the shared
+        file was older than a minute. That answer is 9.4 MB and took 20-60 s over the tailnet, so the file was stale
+        while each read ran and 5-8 reads were open on cmux13s-mac-mini at any time: about 1.4 MB/s per mini and
+        17 MB/s out of the controller, which kept cmux-lawrence's tailscaled at 100-195% CPU and cost 5-33% loss to
+        every AWS Mac. A gate whose neighbour holds the read uses the shared file (up to HOST_LOAD_CAP_FEED_STALE_S
+        old) instead of starting another."""
+        self.jobs = [self.job("in_progress", "cmux20-glaeda-1")]
+        self.assertIsNotNone(self.poll())
+        before = self.fetches
+        lock = (self.state / hook.HOST_LOAD_CAP_FEED_FILE).with_suffix(".lock")
+        with open(lock, "a") as held:
+            fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)  # another runner's gate is reading
+            self.gate.cap_samples.clear()
+            why = self.poll()
+        self.assertEqual(self.fetches, before, "no second read while one runs")
+        self.assertTrue(why and why.startswith(hook.LOAD_CAPPED), "the shared file still decides")
+        self.gate.cap_samples.clear()
+        self.poll()
+        self.assertGreater(self.fetches, before, "the lock free again, a stale file is read anew")
+
+    def test_the_feed_read_asks_for_gzip(self) -> None:
+        """The same read asks for gzip: 9.4 MB plain, about 1 MB gzip (the controller compresses on request)."""
+        import gzip
+        import http.server
+        seen: list = []
+        doc = {"receiver_last_delivery": self.stamp(5), "jobs": [self.job("in_progress", "cmux20-glaeda-1")] * 50}
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args) -> None:
+                pass
+
+            def do_GET(self) -> None:
+                seen.append(self.headers.get("Accept-Encoding"))
+                body = json.dumps(doc).encode()
+                gz = "gzip" in (self.headers.get("Accept-Encoding") or "")
+                if gz:
+                    body = gzip.compress(body)
+                self.send_response(200)
+                if gz:
+                    self.send_header("Content-Encoding", "gzip")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        with mock.patch.dict(os.environ, {"CMUX_CI_CONTROLLER": f"http://127.0.0.1:{server.server_address[1]}"}):
+            summary = REAL_LOAD_CAP_FETCH(self.NOW)
+        self.assertEqual(seen, ["gzip"])
+        self.assertIsNotNone(summary)
+        self.assertEqual(len(summary["jobs"]), 50)
 
     def test_an_over_cap_side_listener_defers_while_another_host_keeps_up(self) -> None:
         self.jobs = [self.job("in_progress", "cmux20-glaeda-1")]
