@@ -6,7 +6,7 @@
     "http://100.89.225.106:31415"
   ],
   "placeholder": "subrouter",
-  "probe_every_s": 1800,
+  "probe_every_s": 21600,
   "claude_code": {
     "downloads": "https://downloads.claude.ai/claude-code-releases",
     "channel": "stable",
