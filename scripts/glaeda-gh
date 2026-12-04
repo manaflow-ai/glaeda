@@ -20667,6 +20667,20 @@ def land_merge_argv(answer: dict, repo: str, number: str, sha: str) -> list[str]
     return ["pr", "merge", number, "-R", repo, "--squash", "--match-head-commit", sha]
 
 
+# GitHub's synchronous merge stalled (the land's merge then goes once to merge-async): a 502, or a 405 for a merge it
+# left in progress (manaflow-ai/cmuxterm-hq#48006, #48100, 2026-12-02/03)
+LAND_MERGE_STALLED = re.compile(r"Merge already in progress|HTTP 502|Bad Gateway", re.I)
+LAND_MERGE_ASYNC_PENDING = re.compile(r"already pending", re.I)  # merge-async's 409 for a request it already holds
+LAND_MERGE_JUDGE_REFUSED = re.compile(r"^(?:land[-_]judge|merge[-_]hold): refused", re.M)
+
+
+def land_merge_async_argv(repo: str, number: str, sha: str) -> list[str]:
+    """The gh arguments of the stalled merge's one retry: PUT pulls/N/merge-async (202 "Merge request enqueued."),
+    the same squash pinned to SHA."""
+    return ["api", "-X", "PUT", f"repos/{repo}/pulls/{number}/merge-async", "-f", f"sha={sha}", "-f",
+            "merge_method=squash"]
+
+
 def land_action(answer: dict, head: str) -> dict:
     """The answer's "action" when it is one this queue knows, else the fallback table's."""
     act = answer.get("action")
@@ -30517,6 +30531,23 @@ class LandQueue:
             got = self.call([gh, *land_merge_argv(answer, repo, number, sha)],
                             LAND_MERGE_DEADLINE, e, land_override_env(e))  # the shim's land_judge reads the override
         said = f"{got.stderr or ''} {got.stdout or ''}"
+        if got.returncode != 0 and not self.broker_client() and LAND_MERGE_STALLED.search(said) \
+                and not LAND_MERGE_JUDGE_REFUSED.search(said):
+            # GitHub's synchronous merge stalled (manaflow-ai/cmuxterm-hq#48006, #48100, 2026-12-02/03): 502, then 405
+            # "Merge already in progress" for hours, while PUT pulls/N/merge-async merged. land_judge passed this head
+            # (its refusal never reaches here); the same pinned squash goes once to merge-async through the shim, and
+            # the entry waits for the cache to show the merge. A broker client's land sends it itself (owner_merge_send).
+            queued = self.call([gh, *land_merge_async_argv(repo, number, sha)], LAND_MERGE_DEADLINE, e,
+                               land_override_env(e))
+            told = f"{queued.stderr or ''} {queued.stdout or ''}"
+            if queued.returncode == 0 or LAND_MERGE_ASYNC_PENDING.search(told):
+                with self.lock:
+                    self.finish(e, queued)
+                    self.history(e, "merge_async", head=sha[:12])
+                    self.nudge(e["key"])
+                    self.wait(e, {"kind": "retry", "why": f"merge-async enqueued at {sha[:12]} (GitHub's synchronous "
+                                  f"merge stalled: {land_trim(said)[-120:]}); the cache will say"}, LAND_RETRY_DEFAULT)
+                return
         if got.returncode != 0 and LAND_STEP_QUOTA.search(said):
             with self.lock:  # the shim's land_judge judged it on a spent quota: parked, and no `pr view` after it
                 self.finish(e, got)
