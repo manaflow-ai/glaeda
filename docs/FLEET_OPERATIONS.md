@@ -275,6 +275,28 @@ the names to `machines/fleet/role_holders/ci-runner.json`, land that PR, and run
 and `lane_tools` so the minis also host agent lanes. Finally, land the operator manifest's diff in
 cmuxterm-hq `build-fleet/mini-fleet.json`.
 
+## A person reserves a mini
+
+A person (or their agents) who needs a fleet Mac to themselves reserves it with the build controller's
+fleet lease, never by writing `reservation.json` by hand:
+
+```bash
+cmux-ci lease take HOST --for 2h --reason "what it is for"   # 30m to 8h; --wait 1h queues behind a running job
+cmux-ci lease list                                           # the lease, its owner and time left
+cmux-ci lease extend HOST --for 2h                           # or `lease beat HOST` while still in use
+cmux-ci lease release HOST                                   # give it back the moment you are done
+```
+
+The owner is the caller's own tailnet login (cmuxterm-hq `build-fleet/cmd/controller/fleet_leases.go`), so
+any person on the tailnet who reaches the controller (`http://100.89.225.106:18765`) can take one; a lane holds
+at most 2 machines and at most a quarter of the PR-runner Macs are leased at once. The mini's worker writes this
+repository's host reservation marker (`/Users/Shared/cmux-build-fleet/reservation.json`,
+`glaeda-reservation/v1`, owner = the login, `until` = the lease's end). From then on the runner hook refuses new
+GitHub jobs there (`docs/CMUX_MINI_RUNNER.md`, the reserved-host refusal) and the controller places no fleet
+step there; a job already running finishes and is never cancelled. The marker's `until` is absolute, so a
+forgotten lease lapses by itself, and on release the worker removes the marker at its next heartbeat. Never
+release or overwrite another person's lease (`--force` exists for the fleet's operators only).
+
 ## Runbook map
 
 - [`FLEET_STATUS.md`](FLEET_STATUS.md) defines the typed status document and finding schema.
