@@ -183,12 +183,13 @@ python_prepare() {  # DIR
   mkdir -p "$HOME/.local/bin" "$(home "$1")"
 }
 
-python_target() {  # print the interpreter ~/.local/bin/python3 runs (its link target or its exec line), or fail
+python_target() {  # print the interpreter ~/.local/bin/python3 runs, or fail: its link target (the old form), or the
+  # exec line of a script that is exactly "#!/bin/sh", one comment line and "exec PATH "$@"" (PATH bare or single-quoted)
   local link="$HOME/.local/bin/python3"
-  if [ -L "$link" ]; then readlink "$link"
-  elif [ -f "$link" ]; then sed -n 's/^exec \(.*\) "\$@"$/\1/p' "$link" | head -1 | grep .
-  else return 1
-  fi
+  if [ -L "$link" ]; then readlink "$link"; return; fi
+  [ -f "$link" ] && [ "$(wc -l < "$link" | tr -d ' ')" = 3 ] && [ "$(sed -n 1p "$link")" = '#!/bin/sh' ] || return 1
+  sed -n 2p "$link" | grep -q '^#' || return 1
+  sed -n "3s/^exec '\\{0,1\\}\\([^' ]*\\)'\\{0,1\\} \"\\\$@\"\$/\\1/p" "$link" | grep .
 }
 
 python_link() {  # DIR MIN
@@ -201,7 +202,8 @@ python_link() {  # DIR MIN
       *) refuse "$link exists and was not made by glaeda-mini-fleet; move it aside first" ;;
     esac
   fi
-  body=$(printf '#!/bin/sh\n# glaeda-mini-fleet python_link: exec, not a link, so a venv made with it finds its standard library.\nexec %s "$@"\n' "$dir/bin/python3")
+  case "$dir" in *"'"*) refuse "$dir has a quote in its path" ;; esac
+  body=$(printf '#!/bin/sh\n# glaeda-mini-fleet python_link: exec, not a link, so a venv made with it finds its standard library.\nexec '"'"'%s'"'"' "$@"\n' "$dir/bin/python3")
   if [ ! -L "$link" ] && [ -f "$link" ] && [ "$(cat "$link")" = "$body" ]; then
     say "unchanged: $link -> $dir/bin/python3"; return 0
   fi
@@ -672,7 +674,10 @@ share_have() {  # THING ARGS...: exit 0 when this host already has THING, 1 (10 
   case "$1" in
     xcode) if [ -e "$2" ] || [ -L "$2" ]; then xcode_matches "$2" "$3" "$4" || refuse "$2 exists and is not Xcode $3 ($4)"; say "unchanged: $2"; exit 0; fi; exit 1 ;;
     candidate) candidate_check "$2" "$3" "$4" ;;  # exits 10 when absent
-    python) local p="$HOME/.local/bin/python3"; [ -x "$p" ] && python_at_least "$p" "$2" && { say "unchanged: $p"; exit 0; }; exit 1 ;;
+    python) local p="$HOME/.local/bin/python3" d
+      # An old python_link symlink runs but its venvs cannot start: rewrite it as the script in place, no copy needed.
+      if [ -L "$p" ] && d=$(python_ours) && python_at_least "$d/bin/python3" "$2"; then python_link "~/.local/$(basename "$d")" "$2"; exit 0; fi
+      [ -x "$p" ] && python_at_least "$p" "$2" && { say "unchanged: $p"; exit 0; }; exit 1 ;;
     metal) DEVELOPER_DIR="$2" xcrun metal --version >/dev/null 2>&1 && { say "unchanged: Metal toolchain present"; exit 0; }; exit 1 ;;
     rustup|brew) exit 1 ;;
     *) refuse "unknown thing $1" ;;

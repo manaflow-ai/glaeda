@@ -3038,7 +3038,7 @@ class FixLibraryTests(unittest.TestCase):
             wrapper = home / ".local/bin/python3"
             # An exec script, not a link: a venv made through a link cannot find its standard library (2026-12-06).
             self.assertFalse(wrapper.is_symlink())
-            self.assertIn(f'exec {dist}/python3 "$@"', wrapper.read_text())
+            self.assertIn(f"exec '{dist}/python3' \"$@\"", wrapper.read_text())
             self.assertEqual(subprocess.run([os.fspath(wrapper), "--version"], capture_output=True, text=True).stdout,
                              "Python 3.14.0\n")
             # Idempotent: its own script is kept, not refused.
@@ -3049,6 +3049,21 @@ class FixLibraryTests(unittest.TestCase):
             wrapper.unlink()
             wrapper.symlink_to(f"{dist}/python3")
             self.assertEqual(self.call(home, "python_link", "~/.local/python-3.14", "3.13").returncode, 0)
+            self.assertFalse(wrapper.is_symlink())
+            # The script written by hand on the minis on 2026-12-06 (a bare path, its own comment) is ours too.
+            wrapper.write_text(f'#!/bin/sh\n# a1472 2026-12-06: was a link\nexec {dist}/python3 "$@"\n')
+            self.assertEqual(self.call(home, "python_link", "~/.local/python-3.14", "3.13").returncode, 0)
+            self.assertIn("glaeda-mini-fleet python_link", wrapper.read_text())
+            # A script that does more than exec is someone else's: refused, and kept.
+            foreign = f'#!/bin/sh\nexport PYTHONPATH=/x\n# mine\nexec {dist}/python3 "$@"\n'
+            wrapper.write_text(foreign)
+            self.assertEqual(self.call(home, "python_link", "~/.local/python-3.14", "3.13").returncode, 3)
+            self.assertEqual(wrapper.read_text(), foreign)
+            # share_have python rewrites an old link in place (no copy from a peer), then answers that it has it.
+            wrapper.unlink()
+            wrapper.symlink_to(f"{dist}/python3")
+            have = self.call(home, "share_have", "python", "3.13")
+            self.assertEqual(have.returncode, 0, have.stderr)
             self.assertFalse(wrapper.is_symlink())
 
     def test_a_venv_made_through_python_link_imports_its_standard_library(self) -> None:
