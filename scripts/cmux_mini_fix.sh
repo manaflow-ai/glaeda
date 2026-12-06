@@ -174,22 +174,40 @@ submodules() {  # ROOT DEPTH (0 means full history)
   say "submodules: $(git -C "$root" submodule status --recursive | grep -c '^ ' || true) initialized"
 }
 
-# A relocatable CPython that the operator copied to DIR becomes ~/.local/bin/python3.
+# A relocatable CPython that the operator copied to DIR becomes ~/.local/bin/python3: a two-line sh script that execs
+# DIR/bin/python3, not a link to it. A venv made through a link records the link's directory as its home
+# (~/.local/bin), looks for the standard library in ~/.local/lib/python3.X and cannot import encodings: every
+# land-gates setup on cmux26/27/31/33/35-37 failed that way (2026-12-06, hq docs/handbook/
+# tool-started-by-the-paths-old-python.md). exec keeps sys.executable at DIR/bin/python3, so a venv finds its home.
 python_prepare() {  # DIR
   mkdir -p "$HOME/.local/bin" "$(home "$1")"
 }
 
+python_target() {  # print the interpreter ~/.local/bin/python3 runs (its link target or its exec line), or fail
+  local link="$HOME/.local/bin/python3"
+  if [ -L "$link" ]; then readlink "$link"
+  elif [ -f "$link" ]; then sed -n 's/^exec \(.*\) "\$@"$/\1/p' "$link" | head -1 | grep .
+  else return 1
+  fi
+}
+
 python_link() {  # DIR MIN
-  local dir link="$HOME/.local/bin/python3"; dir=$(home "$1")
+  local dir link="$HOME/.local/bin/python3" body; dir=$(home "$1")
   "$dir/bin/python3" -c 'import sys; want = tuple(int(p) for p in sys.argv[1].split(".")); sys.exit(sys.version_info[:len(want)] < want)' "$2" \
     || refuse "$dir/bin/python3 does not run or is older than $2"
   if [ -e "$link" ] || [ -L "$link" ]; then
-    case "$(readlink "$link" || true)" in
-      "$HOME"/.local/python-*) ;;
+    case "$(python_target || true)" in
+      "$HOME"/.local/python-*/bin/python3) ;;
       *) refuse "$link exists and was not made by glaeda-mini-fleet; move it aside first" ;;
     esac
   fi
-  ln -sfn "$dir/bin/python3" "$link"
+  body=$(printf '#!/bin/sh\n# glaeda-mini-fleet python_link: exec, not a link, so a venv made with it finds its standard library.\nexec %s "$@"\n' "$dir/bin/python3")
+  if [ ! -L "$link" ] && [ -f "$link" ] && [ "$(cat "$link")" = "$body" ]; then
+    say "unchanged: $link -> $dir/bin/python3"; return 0
+  fi
+  printf '%s\n' "$body" > "$link.glaeda-new"
+  chmod 755 "$link.glaeda-new"
+  mv -f "$link.glaeda-new" "$link"
   say "python3: $("$link" --version)"
 }
 
@@ -605,8 +623,8 @@ xcode_matches() {  # APP VERSION BUILD
   [ "$v|$b" = "$2|$3" ]
 }
 
-python_ours() {  # print the ~/.local/python-* directory ~/.local/bin/python3 points into, or fail
-  local target; target=$(readlink "$HOME/.local/bin/python3" 2>/dev/null) || return 1
+python_ours() {  # print the ~/.local/python-* directory ~/.local/bin/python3 runs, or fail
+  local target; target=$(python_target 2>/dev/null) || return 1
   case "$target" in "$HOME"/.local/python-*/bin/python3) dirname "$(dirname "$target")" ;; *) return 1 ;; esac
 }
 
