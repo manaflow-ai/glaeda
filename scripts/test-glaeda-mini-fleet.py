@@ -3035,9 +3035,58 @@ class FixLibraryTests(unittest.TestCase):
             (home / ".local/bin/python3").unlink()
             linked = self.call(home, "python_link", "~/.local/python-3.14", "3.13")
             self.assertEqual(linked.returncode, 0, linked.stderr)
-            self.assertEqual(os.readlink(home / ".local/bin/python3"), f"{dist}/python3")
-            # Idempotent: its own link is replaced, not refused.
+            wrapper = home / ".local/bin/python3"
+            # An exec script, not a link: a venv made through a link cannot find its standard library (2026-12-06).
+            self.assertFalse(wrapper.is_symlink())
+            self.assertIn(f"exec '{dist}/python3' \"$@\"", wrapper.read_text())
+            self.assertEqual(subprocess.run([os.fspath(wrapper), "--version"], capture_output=True, text=True).stdout,
+                             "Python 3.14.0\n")
+            # Idempotent: its own script is kept, not refused.
+            again = self.call(home, "python_link", "~/.local/python-3.14", "3.13")
+            self.assertEqual(again.returncode, 0, again.stderr)
+            self.assertIn("unchanged", again.stdout + again.stderr)
+            # A link the old python_link made is replaced by the script.
+            wrapper.unlink()
+            wrapper.symlink_to(f"{dist}/python3")
             self.assertEqual(self.call(home, "python_link", "~/.local/python-3.14", "3.13").returncode, 0)
+            self.assertFalse(wrapper.is_symlink())
+            # The script written by hand on the minis on 2026-12-06 (a bare path, its own comment) is ours too.
+            wrapper.write_text(f'#!/bin/sh\n# a1472 2026-12-06: was a link\nexec {dist}/python3 "$@"\n')
+            self.assertEqual(self.call(home, "python_link", "~/.local/python-3.14", "3.13").returncode, 0)
+            self.assertIn("glaeda-mini-fleet python_link", wrapper.read_text())
+            # A script that does more than exec is someone else's: refused, and kept.
+            foreign = f'#!/bin/sh\nexport PYTHONPATH=/x\n# mine\nexec {dist}/python3 "$@"\n'
+            wrapper.write_text(foreign)
+            self.assertEqual(self.call(home, "python_link", "~/.local/python-3.14", "3.13").returncode, 3)
+            self.assertEqual(wrapper.read_text(), foreign)
+            # share_have python rewrites an old link in place (no copy from a peer), then answers that it has it.
+            wrapper.unlink()
+            wrapper.symlink_to(f"{dist}/python3")
+            have = self.call(home, "share_have", "python", "3.13")
+            self.assertEqual(have.returncode, 0, have.stderr)
+            self.assertFalse(wrapper.is_symlink())
+
+    def test_a_venv_made_through_python_link_imports_its_standard_library(self) -> None:
+        """cmux35, 2026-12-06: `python3 -m venv` through the ~/.local/bin/python3 link made a venv homed at
+        ~/.local/bin whose python could not import encodings; through the script it is homed at the real install."""
+        standalone = sorted(Path.home().glob(".local/share/uv/python/cpython-3.1[3-9]*/bin/python3"))
+        standalone = [p for p in standalone if not p.parent.parent.is_symlink()]
+        if not standalone:
+            self.skipTest("needs a relocatable CPython 3.13+ (uv python install 3.13)")
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            (home / ".local").mkdir()
+            # The install as the operator copies it: ~/.local/python-X with its own bin/ and lib/.
+            (home / ".local/python-3.x").symlink_to(standalone[-1].parent.parent, target_is_directory=True)
+            (home / ".local/bin").mkdir()
+            linked = self.call(home, "python_link", "~/.local/python-3.x", "3.13")
+            self.assertEqual(linked.returncode, 0, linked.stderr)
+            venv = home / "v"
+            subprocess.run([os.fspath(home / ".local/bin/python3"), "-m", "venv", "--without-pip", os.fspath(venv)],
+                           check=True, capture_output=True, timeout=120)
+            self.assertNotIn(f"home = {home / '.local/bin'}\n", (venv / "pyvenv.cfg").read_text())
+            ran = subprocess.run([os.fspath(venv / "bin/python"), "-c", "import encodings"], capture_output=True, text=True)
+            self.assertEqual(ran.returncode, 0, ran.stderr)
 
     def ios_sandbox(self, home: Path, available: bool = False, booted: bool = False, free_gib: int = 220,
                     yields: str = "23F77") -> Path:

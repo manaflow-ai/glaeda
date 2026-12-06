@@ -174,22 +174,42 @@ submodules() {  # ROOT DEPTH (0 means full history)
   say "submodules: $(git -C "$root" submodule status --recursive | grep -c '^ ' || true) initialized"
 }
 
-# A relocatable CPython that the operator copied to DIR becomes ~/.local/bin/python3.
+# A relocatable CPython that the operator copied to DIR becomes ~/.local/bin/python3: a two-line sh script that execs
+# DIR/bin/python3, not a link to it. A venv made through a link records the link's directory as its home
+# (~/.local/bin), looks for the standard library in ~/.local/lib/python3.X and cannot import encodings: every
+# land-gates setup on cmux26/27/31/33/35-37 failed that way (2026-12-06, hq docs/handbook/
+# tool-started-by-the-paths-old-python.md). exec keeps sys.executable at DIR/bin/python3, so a venv finds its home.
 python_prepare() {  # DIR
   mkdir -p "$HOME/.local/bin" "$(home "$1")"
 }
 
+python_target() {  # print the interpreter ~/.local/bin/python3 runs, or fail: its link target (the old form), or the
+  # exec line of a script that is exactly "#!/bin/sh", one comment line and "exec PATH "$@"" (PATH bare or single-quoted)
+  local link="$HOME/.local/bin/python3"
+  if [ -L "$link" ]; then readlink "$link"; return; fi
+  [ -f "$link" ] && [ "$(wc -l < "$link" | tr -d ' ')" = 3 ] && [ "$(sed -n 1p "$link")" = '#!/bin/sh' ] || return 1
+  sed -n 2p "$link" | grep -q '^#' || return 1
+  sed -n "3s/^exec '\\{0,1\\}\\([^' ]*\\)'\\{0,1\\} \"\\\$@\"\$/\\1/p" "$link" | grep .
+}
+
 python_link() {  # DIR MIN
-  local dir link="$HOME/.local/bin/python3"; dir=$(home "$1")
+  local dir link="$HOME/.local/bin/python3" body; dir=$(home "$1")
   "$dir/bin/python3" -c 'import sys; want = tuple(int(p) for p in sys.argv[1].split(".")); sys.exit(sys.version_info[:len(want)] < want)' "$2" \
     || refuse "$dir/bin/python3 does not run or is older than $2"
   if [ -e "$link" ] || [ -L "$link" ]; then
-    case "$(readlink "$link" || true)" in
-      "$HOME"/.local/python-*) ;;
+    case "$(python_target || true)" in
+      "$HOME"/.local/python-*/bin/python3) ;;
       *) refuse "$link exists and was not made by glaeda-mini-fleet; move it aside first" ;;
     esac
   fi
-  ln -sfn "$dir/bin/python3" "$link"
+  case "$dir" in *"'"*) refuse "$dir has a quote in its path" ;; esac
+  body=$(printf '#!/bin/sh\n# glaeda-mini-fleet python_link: exec, not a link, so a venv made with it finds its standard library.\nexec '"'"'%s'"'"' "$@"\n' "$dir/bin/python3")
+  if [ ! -L "$link" ] && [ -f "$link" ] && [ "$(cat "$link")" = "$body" ]; then
+    say "unchanged: $link -> $dir/bin/python3"; return 0
+  fi
+  printf '%s\n' "$body" > "$link.glaeda-new"
+  chmod 755 "$link.glaeda-new"
+  mv -f "$link.glaeda-new" "$link"
   say "python3: $("$link" --version)"
 }
 
@@ -605,8 +625,8 @@ xcode_matches() {  # APP VERSION BUILD
   [ "$v|$b" = "$2|$3" ]
 }
 
-python_ours() {  # print the ~/.local/python-* directory ~/.local/bin/python3 points into, or fail
-  local target; target=$(readlink "$HOME/.local/bin/python3" 2>/dev/null) || return 1
+python_ours() {  # print the ~/.local/python-* directory ~/.local/bin/python3 runs, or fail
+  local target; target=$(python_target 2>/dev/null) || return 1
   case "$target" in "$HOME"/.local/python-*/bin/python3) dirname "$(dirname "$target")" ;; *) return 1 ;; esac
 }
 
@@ -654,7 +674,10 @@ share_have() {  # THING ARGS...: exit 0 when this host already has THING, 1 (10 
   case "$1" in
     xcode) if [ -e "$2" ] || [ -L "$2" ]; then xcode_matches "$2" "$3" "$4" || refuse "$2 exists and is not Xcode $3 ($4)"; say "unchanged: $2"; exit 0; fi; exit 1 ;;
     candidate) candidate_check "$2" "$3" "$4" ;;  # exits 10 when absent
-    python) local p="$HOME/.local/bin/python3"; [ -x "$p" ] && python_at_least "$p" "$2" && { say "unchanged: $p"; exit 0; }; exit 1 ;;
+    python) local p="$HOME/.local/bin/python3" d
+      # An old python_link symlink runs but its venvs cannot start: rewrite it as the script in place, no copy needed.
+      if [ -L "$p" ] && d=$(python_ours) && python_at_least "$d/bin/python3" "$2"; then python_link "~/.local/$(basename "$d")" "$2"; exit 0; fi
+      [ -x "$p" ] && python_at_least "$p" "$2" && { say "unchanged: $p"; exit 0; }; exit 1 ;;
     metal) DEVELOPER_DIR="$2" xcrun metal --version >/dev/null 2>&1 && { say "unchanged: Metal toolchain present"; exit 0; }; exit 1 ;;
     rustup|brew) exit 1 ;;
     *) refuse "unknown thing $1" ;;
