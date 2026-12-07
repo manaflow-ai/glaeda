@@ -31,7 +31,7 @@ concurrency:
 jobs:
   dispatch:
     if: github.repository == 'manaflow-ai/glaeda'
-    runs-on: cmux-lane-host-linux
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
       - name: Start sync-main in teamleaderleo/glaeda when the mains differ
