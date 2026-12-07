@@ -35956,6 +35956,34 @@ class LandTest(Base):
             self.assertIn(f"stopped: teammate: {why}", self.w.sent()[-1][-1])
             self.assertEqual((self.w.gh_calls("pr", "merge"), self.w.gh_calls("api", "-X", "PUT")), ([], []))
 
+    def test_a_stalled_merge_goes_once_to_merge_async_pinned_and_waits(self):
+        """manaflow-ai/cmuxterm-hq, 2026-12-02 15:01Z to 12-03 11:01Z and from 12-03 21:11Z (hq#48006, #48100, #48127):
+        GitHub's synchronous merge answered 502, then 405 "Merge already in progress" for hours, while PUT
+        pulls/N/merge-async merged. The judged merge stalled: the same pinned squash goes once to merge-async through
+        the shim, and the entry waits for the cache to show the merge instead of counting a refusal."""
+        for said in ("GraphQL: Merge already in progress (mergePullRequest)", "HTTP 502: 502 Bad Gateway"):
+            with self.subTest(said=said):
+                self.setUp()
+                self.pr(LA)
+                self.land()
+                self.w.answers.append(ok_answer(LA))
+                self.w.gh_rc["merge"], self.w.gh_err["merge"] = 1, said
+                e = self.tick()
+                sent = [c for c in self.w.gh_calls("api", "-X", "PUT") if c[3].endswith("/merge-async")]
+                self.assertEqual(sent, [["api", "-X", "PUT", "repos/o/r/pulls/1/merge-async", "-f", f"sha={LA}",
+                                         "-f", "merge_method=squash"]])
+                self.assertEqual(e["state"], "waiting")
+                self.assertIn("merge-async", e["wait"]["why"])
+                self.assertFalse(e.get("stepFail"))
+
+    def test_a_plain_merge_refusal_never_goes_to_merge_async(self):
+        self.pr(LA)
+        self.land()
+        self.w.answers.append(ok_answer(LA))
+        self.w.gh_rc["merge"], self.w.gh_err["merge"] = 1, "GraphQL: Pull Request is not mergeable (mergePullRequest)"
+        self.tick()
+        self.assertFalse([c for c in self.w.gh_calls("api") if "merge-async" in " ".join(c)])
+
     def test_land_merge_argv_is_rest_only_for_a_via_rest_merge(self):
         sha = "a" * 40
         gh_merge = ["pr", "merge", "1", "-R", "o/r", "--squash", "--match-head-commit", sha]
