@@ -24542,7 +24542,7 @@ class RunnersTest(BrokerBase):
             gg.cmd_runners("o", None, True)
         doc = json.loads(out.getvalue())
         self.assertEqual((doc["runners"], doc["online"], doc["busy"], doc["busyRunners"]), (3, 2, 1, ["a"]))
-        self.assertEqual(doc["labels"]["mini"], {"online": 2, "busy": 1})
+        self.assertEqual(doc["labels"]["mini"], {"online": 2, "busy": 1, "registered": 2})
         with self.assertRaises(gg.WatchError):
             gg.cmd_runners("not a scope", None, False)
 
@@ -24564,6 +24564,24 @@ class RunnersTest(BrokerBase):
         with mock.patch.object(gg, "run_bounded", side_effect=answer), contextlib.redirect_stdout(out):
             gg.cmd_runners("o/r", "side", False)
         self.assertIn("[read: 1 repo + 2 org]", out.getvalue())
+
+    def test_a_label_total_counts_only_that_labels_registrations(self) -> None:
+        # 2026-12-07: "2 online of 1010 registered (label cmux-gui)": the total was every org registration.
+        rows = ([{"name": f"x{n}", "status": "offline", "busy": False, "labels": ["linux"]} for n in range(1000)]
+                + [{"name": "g1", "status": "online", "busy": True, "labels": ["cmux-gui"]},
+                   {"name": "g2", "status": "offline", "busy": False, "labels": ["cmux-gui"]}])
+        done = subprocess.CompletedProcess([], 0, "\n".join(json.dumps(r) for r in rows) + "\n", "")
+        out = io.StringIO()
+        with mock.patch.object(gg, "run_bounded", return_value=done), contextlib.redirect_stdout(out):
+            gg.cmd_runners("o", "cmux-gui", True)
+        doc = json.loads(out.getvalue())
+        self.assertEqual((doc["runners"], doc["online"], doc["inScope"]), (2, 1, 1002))
+        self.assertEqual(doc["labels"]["cmux-gui"], {"online": 1, "busy": 1, "registered": 2})
+        out = io.StringIO()
+        with mock.patch.object(gg, "run_bounded", return_value=done), contextlib.redirect_stdout(out):
+            gg.cmd_runners("o", "cmux-gui", False)
+        self.assertIn("1 online of 2 registered with label cmux-gui", out.getvalue())
+        self.assertIn("1002 registrations in scope", out.getvalue())
 
     def test_repo_scope_names_an_org_listing_it_could_not_read(self) -> None:
         # env=: these reads carry internal_env(), so a fake that ignores it stops matching the caller.
@@ -24634,7 +24652,7 @@ class RunnersTest(BrokerBase):
         self.assertEqual(doc["scopes"], {"repo": 39, "CI_RUNNER_STATE": 4})
         self.assertNotIn("unknown", doc)
         text = self.runners_out(self.org_hidden(state), False)
-        self.assertIn("3 online of 43 registered, 2 busy", text)
+        self.assertIn("3 online of 4 registered with label side, 2 busy (43 registrations in scope)", text)
         self.assertIn("CI_RUNNER_STATE", text)
 
     def test_a_stale_or_foreign_runner_census_is_unknown(self) -> None:
