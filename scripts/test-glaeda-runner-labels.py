@@ -15,11 +15,11 @@ import glaeda_runner_labels as rl  # noqa: E402
 HEAD = "name: x\non: push\njobs:\n"
 
 
-def check(body: str, allowed: dict[tuple[str, str], str] | None = None) -> list[str]:
+def check(body: str, allowed: dict[tuple[str, str], str] | None = None, private: bool = False) -> list[str]:
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp) / "w.yml"
         path.write_text(HEAD + body, encoding="utf-8")
-        return rl.violations([path], allowed or {})
+        return rl.violations([path], allowed or {}, private)
 
 
 class Refuses(unittest.TestCase):
@@ -127,6 +127,25 @@ class Accepts(unittest.TestCase):
         self.assertEqual(check(body), [])
 
 
+class PrivateExemption(unittest.TestCase):
+    # coordinator, quoting Leo: "For these approvals, I mostly want to just make sure no outsiders can somehow hijack
+    # the things." Outsiders open pull requests only on a public repository, so a private one may name our labels.
+    BODY = "  d:\n    runs-on: cmux-fleet-linux-x64\n"
+
+    def test_a_private_repository_may_name_our_labels_and_a_public_one_may_not(self) -> None:
+        self.assertEqual(check(self.BODY, private=True), [])
+        self.assertTrue(check(self.BODY, private=False))
+
+    def test_visibility_fails_closed_to_public(self) -> None:
+        import os
+        from unittest import mock
+        with mock.patch.dict(os.environ, {}, clear=True):
+            self.assertFalse(rl.repo_is_private())
+            self.assertFalse(rl.repo_is_private(""))
+        self.assertFalse(rl.repo_is_private("not a repo; rm"))
+        self.assertFalse(rl.repo_is_private("manaflow-ai/this-repo-does-not-exist-0"))
+
+
 class OwnedLabel(unittest.TestCase):
     """glaeda#51, 2026-12-06: the fork's Verify (run 47282127530) queued for days on cmux-lane-host-linux while four
     such runners sat idle: our runner groups refuse public repositories. Leo: put them on Blacksmith."""
@@ -156,6 +175,8 @@ class OwnedLabel(unittest.TestCase):
         self.assertEqual(check(body), [])
 
     def test_no_workflow_names_our_label_where_it_cannot_run(self) -> None:
+        if rl.repo_is_private():
+            self.skipTest("a private repository may name its own labels")
         for path in rl.workflow_files([]):
             with self.subTest(path=path.name):
                 self.assertEqual(rl.owned_jobs(path), {})

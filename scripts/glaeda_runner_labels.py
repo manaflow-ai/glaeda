@@ -225,8 +225,37 @@ def owned_jobs(path: Path) -> dict[str, list[str]]:
     return {j: lines for j, lines in found.items() if j not in gated}
 
 
-def violations(paths: list[Path], allowed: dict[tuple[str, str], str] | None = None) -> list[str]:
+def repo_is_private(repository: str | None = None) -> bool:
+    """True only when GitHub says this repository is private. Outsiders can open pull requests only against a public
+    one, so the rule that our own runner labels never appear in a job (OWNED) is for public repositories; a private one
+    (no outsider can hijack its runners) may name them. Fails closed to public: unset, unreadable or anything but an
+    exact `true` is public."""
+    import os
+    import subprocess
+    if repository is None:
+        # In Actions the event payload says so with no token: the repository the run is in.
+        try:
+            import json
+            event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text(encoding="utf-8"))
+            if event.get("repository", {}).get("private") is True:
+                return True
+        except (KeyError, OSError, ValueError, AttributeError):
+            pass
+    repository = repository or os.environ.get("GITHUB_REPOSITORY", "")
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository):
+        return False
+    try:
+        out = subprocess.run(["gh", "api", f"repos/{repository}", "--jq", ".private"], capture_output=True, text=True,
+                             timeout=20, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return out.returncode == 0 and out.stdout.strip() == "true"
+
+
+def violations(paths: list[Path], allowed: dict[tuple[str, str], str] | None = None,
+               private: bool | None = None) -> list[str]:
     allowed = HOSTED_ALLOWED if allowed is None else allowed
+    private = repo_is_private() if private is None else private
     problems: list[str] = []
     seen: set[tuple[str, str]] = set()
     for path in paths:
@@ -237,7 +266,7 @@ def violations(paths: list[Path], allowed: dict[tuple[str, str], str] | None = N
                 continue
             problems += [f"{line}  (job {job or '<outside jobs>'} is not in HOSTED_ALLOWED)" for line in lines]
     for path in paths:
-        for job, lines in owned_jobs(path).items():
+        for job, lines in ({} if private else owned_jobs(path)).items():
             problems += [f"{line}  (job {job or '<outside jobs>'} names our own runner label; our groups refuse public "
                          "repositories, so it never starts: use the owner form with a blacksmith-<n>vcpu label, or "
                          "ubuntu-24.04 for a job that holds a secret; glaeda#51)" for line in lines]
