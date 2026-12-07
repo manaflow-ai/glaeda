@@ -3,7 +3,7 @@ name: Mirror
 # Runs only in manaflow-ai/glaeda, the fork the Manaflow minis clone and update from
 # (docs/GLAEDA_OTA.md, Fleet mirror). Every 15 minutes it copies the release tags, the releases and
 # the ota-channels files from teamleaderleo/glaeda byte for byte, and keeps the fork's other
-# workflows disabled except ci.yml (Verify, on our cmux-lane-host-linux runners: pull requests, and every push to main, which makes
+# workflows disabled except ci.yml (Verify, on Blacksmith: pull requests, and every push to main, which makes
 # it the check of record for main in both repositories) and sync-dispatch.yml (starts the main sync on a push
 # here): releases are built, attested and promoted only upstream. main is not copied here: sync-main.yml in
 # teamleaderleo/glaeda keeps both mains equal in both directions and never force-pushes.
@@ -24,7 +24,7 @@ concurrency:
 jobs:
   mirror:
     if: github.repository == 'manaflow-ai/glaeda'
-    runs-on: cmux-lane-host-linux
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
     env:
       GH_TOKEN: ${{ github.token }}

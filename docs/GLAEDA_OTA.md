@@ -275,7 +275,7 @@ back, pause the rollout (`control.yml`, below).
   not start `release.yml`, and it cannot push commits that change workflow files. The workflow runs
   the checked-out `scripts/glaeda-sync-main` with both write keys, so anyone who can merge to either
   `main` can change the sync logic itself.
-- **Checks in the fork.** `ci.yml` (Verify) runs there on our `cmux-lane-host-linux` runners (its macOS rows on Blacksmith) for pull requests and for every
+- **Checks in the fork.** `ci.yml` (Verify) runs there on Blacksmith for pull requests and for every
   push to `main` that changes more than documentation; here it runs for this repository's own pull requests only, on GitHub-hosted runners
   (our runners and Blacksmith serve organizations only). Both mains hold the same commits, so the fork's Verify
   at a commit is its check of record in both repositories, and `glaeda-gh checks teamleaderleo/glaeda

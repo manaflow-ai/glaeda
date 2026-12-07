@@ -134,7 +134,7 @@ The disk JSON labels each catalog family and item with an evidence-bound `platfo
 Apple build and runner state, `linux` for generic cache state observed on a Linux host, `shared`
 for state that can serve either host class, and `unknown` when the path does not prove a class.
 This label is routing and accounting evidence only. It never authorizes deletion. macOS minis keep
-the macOS families needed by their runners; Linux work and its cache belong on our Linux runners (`cmux-lane-host-linux`).
+the macOS families needed by their runners; Linux work and its cache belong on Linux runners (the public glaeda repositories: Blacksmith, glaeda#51).
 
 The accounting object separates `reclaimable` bytes (live candidate verdicts that an apply pass can
 target), `unclassified` bytes (used volume space outside the catalog), and `container.free`/

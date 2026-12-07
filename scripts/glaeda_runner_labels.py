@@ -3,8 +3,8 @@
 
 Rulebook: Linux jobs run on Blacksmith ("just put it on blacksmith / 16vcpu blacksmiths do exist", Leo, 2026-10-27),
 and no runs-on names a GitHub-hosted macOS label. Blacksmith installs on GitHub organizations only, so it serves
-manaflow-ai/glaeda (the fleet fork) but not teamleaderleo/glaeda, a personal-account repository, and no owned runner
-serves this repository either. So:
+manaflow-ai/glaeda (the fleet fork) but not teamleaderleo/glaeda, a personal-account repository; and no owned runner
+serves either repository, since both are public (see OWNED below). So:
 
 - A job that can also run in the fork picks by owner, `${{ github.repository_owner == 'manaflow-ai' &&
   'blacksmith-<n>vcpu-ubuntu-2404' || 'ubuntu-24.04' }}` (macOS rows likewise, `blacksmith-6vcpu-macos-15`): Blacksmith
@@ -13,6 +13,13 @@ serves this repository either. So:
   it runs just for this repository's own pull requests, whose heads the fork does not have.
 - A job gated to this repository (`github.repository == 'teamleaderleo/glaeda'`), or one that measures or probes
   the hosted image itself, is listed in HOSTED_ALLOWED with its reason until the repository moves under an organization.
+
+Our own runner labels (OWNED: cmux-lane-host-*, cmux-fleet-*, cmux-gcp-*, cmux-owned-*) are a finding in any job
+that can run in manaflow-ai/glaeda or here, with no allowlist: both repositories are public, and our runner groups
+refuse public repositories (the fork stays out of our
+owned groups), so such a job queues forever beside idle runners. glaeda#51, 2026-12-06: #3295 moved the fork's Linux
+jobs to cmux-lane-host-linux, and Verify run 47282127530 sat queued for days.
+A job gated to a private home (`github.repository == 'manaflow-ai/cmux-ci'`) may name one.
 
 Any other job that names a hosted label fails CI. An entry whose job no longer names one fails too, so the list only
 shrinks. A runs-on or matrix value is read whole, and any expression in it other than the owner form (or `matrix.<axis>`
@@ -46,10 +53,14 @@ JOB = re.compile(r"^  ([A-Za-z_][A-Za-z0-9_-]*)\s*:\s*(?:#.*)?$")
 # (`github.event_name == 'push' && ...`) would send the fork to the hosted image too, and anything else (`vars`,
 # `needs`, `inputs`, `format()`, `github.event...`) could resolve to a hosted label the text never shows.
 OWNER_BODY = re.compile(
-    r"\s*github\.repository_owner\s*==\s*'manaflow-ai'\s*&&\s*'(?:cmux-lane-host-linux|blacksmith-[0-9]+vcpu-macos-[0-9.]+)'\s*\|\|\s*'[^']+'\s*",
+    r"\s*github\.repository_owner\s*==\s*'manaflow-ai'\s*&&\s*'blacksmith-[0-9]+vcpu-(?:ubuntu-2404|macos-[0-9.]+)'\s*\|\|\s*'[^']+'\s*",
     re.DOTALL)
 MATRIX_BODY = re.compile(r"\s*matrix\.[A-Za-z_][A-Za-z0-9_-]*\s*", re.DOTALL)
 EXPRESSION = re.compile(r"\$\{\{(.*?)\}\}", re.DOTALL)
+# Our own runners' labels. Their groups refuse public repositories, so a job of this public repository (or its public
+# fork) that names one never starts (glaeda#51); only a job gated to a private home may (PRIVATE_GATE).
+OWNED = re.compile(r"(?<![A-Za-z0-9_-])cmux-(?:lane-host|fleet|gcp|owned)-[A-Za-z0-9_-]*")
+PRIVATE_GATE = re.compile(r"github\.repository\s*==\s*'manaflow-ai/(?!glaeda')[A-Za-z0-9_.-]+'")
 # A key whose value, and every line nested under it, selects a runner.
 SELECTOR_KEY = re.compile(r"^(\s*)(?:-\s+)?(runs-on|matrix)\s*:(.*)$")
 
@@ -82,6 +93,9 @@ RELEASE = (PERSONAL + "; glaeda-update installs only releases whose build-proven
            "repository's release.yml on main (SIGNER_WORKFLOW), so releases are built, attested and published here")
 SYNC = (PERSONAL + "; it holds both repositories' write deploy keys (SYNC_UPSTREAM_DEPLOY_KEY, SYNC_MIRROR_DEPLOY_KEY) "
         "as this repository's secrets")
+FORK_SECRET = ("runs only in manaflow-ai/glaeda and holds a write secret of the fork; secrets never run on third-party "
+               "runners (Blacksmith), and our own runner groups refuse public repositories (glaeda#51), so GitHub's "
+               "own runner, free for a public repository, runs it")
 CHANNELS = (PERSONAL + "; it writes the ota-channels release assets of this repository with the job token, which "
             "the fork's mirror.yml copies")
 
@@ -89,6 +103,8 @@ CHANNELS = (PERSONAL + "; it writes the ota-channels release assets of this repo
 HOSTED_ALLOWED: dict[tuple[str, str], str] = {
     ("control.yml", "control"): CHANNELS,
     ("developer-loop-benchmark.yml", "fresh-hosted"): HOSTED_ON_PURPOSE,
+    ("mirror.yml", "mirror"): FORK_SECRET + " (MIRROR_DEPLOY_KEY)",
+    ("sync-dispatch.yml", "dispatch"): FORK_SECRET + " (SYNC_DISPATCH_TOKEN)",
     ("developer-loop-benchmark.yml", "prepared-hosted"): HOSTED_ON_PURPOSE,
     ("podman-closure-probe.yml", "ubuntu-package"): HOSTED_PROBE,
     ("podman-container-closure-probe.yml", "ubuntu-container"): HOSTED_PROBE,
@@ -173,6 +189,42 @@ def hosted_jobs(path: Path) -> dict[str, list[str]]:
     return found
 
 
+def owned_jobs(path: Path) -> dict[str, list[str]]:
+    """job id -> runs-on or matrix lines in that job that name one of our own runner labels (OWNED), for every job not
+    gated to a private home (PRIVATE_GATE in its `if:`). No allowlist: such a job never starts here or in the fork."""
+    found: dict[str, list[str]] = {}
+    gated: set[str] = set()
+    job, in_jobs, key_indent, in_if = "", False, -1, False
+    for number, raw in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
+        line = _strip_comment(raw)
+        if not line.strip():
+            continue
+        indent = len(line) - len(line.lstrip())
+        if indent == 0:
+            in_jobs, job = line.startswith("jobs:"), ""
+            continue
+        if in_jobs and (match := JOB.match(raw)):
+            job, key_indent, in_if = match.group(1), -1, False
+            continue
+        if in_if and indent > 4:
+            if PRIVATE_GATE.search(line):
+                gated.add(job)
+            continue
+        in_if = False
+        if indent == 4 and line.lstrip().startswith("if:"):
+            in_if = True
+            if PRIVATE_GATE.search(line):
+                gated.add(job)
+            continue
+        if key_indent >= 0 and indent <= key_indent:
+            key_indent = -1
+        if (match := SELECTOR_KEY.match(line)):
+            key_indent = indent
+        if key_indent >= 0 and OWNED.search(line):
+            found.setdefault(job, []).append(f"{path.name}:{number}: {line.strip()}")
+    return {j: lines for j, lines in found.items() if j not in gated}
+
+
 def violations(paths: list[Path], allowed: dict[tuple[str, str], str] | None = None) -> list[str]:
     allowed = HOSTED_ALLOWED if allowed is None else allowed
     problems: list[str] = []
@@ -184,6 +236,11 @@ def violations(paths: list[Path], allowed: dict[tuple[str, str], str] | None = N
                 seen.add(key)
                 continue
             problems += [f"{line}  (job {job or '<outside jobs>'} is not in HOSTED_ALLOWED)" for line in lines]
+    for path in paths:
+        for job, lines in owned_jobs(path).items():
+            problems += [f"{line}  (job {job or '<outside jobs>'} names our own runner label; our groups refuse public "
+                         "repositories, so it never starts: use the owner form with a blacksmith-<n>vcpu label, or "
+                         "ubuntu-24.04 for a job that holds a secret; glaeda#51)" for line in lines]
     names = {path.name for path in paths}
     for key in sorted(set(allowed) - seen):
         if key[0] in names:

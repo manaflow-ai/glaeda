@@ -25,7 +25,7 @@ on:
 permissions:
   contents: read
 
-# A push to main is verified in manaflow-ai/glaeda, the fleet fork, on our cmux-lane-host-linux runners (macOS rows on Blacksmith), and not here: both mains hold
+# A push to main is verified in manaflow-ai/glaeda, the fleet fork, on Blacksmith, and not here: both mains hold
 # the same commits (sync-main.yml keeps them equal), so the fork's Verify at a commit is that commit's check of
 # record in both repositories (scripts/glaeda-gh reads it for a teamleaderleo/glaeda head); a documentation-only
 # push runs no Verify (paths-ignore above), in either repository, as before. teamleaderleo/glaeda
@@ -51,7 +51,7 @@ jobs:
     if: ${{ (github.event_name == 'pull_request' || github.repository == 'manaflow-ai/glaeda')
             && (github.event.action != 'edited' || github.event.changes.base.ref.from != '')
             && !(github.event.action == 'labeled' && github.event.label.name != 'ready-to-land' && github.event.label.name != 'full-ci') }}
-    runs-on: ${{ github.repository_owner == 'manaflow-ai' && 'cmux-lane-host-linux' || 'ubuntu-24.04' }}
+    runs-on: ${{ github.repository_owner == 'manaflow-ai' && 'blacksmith-4vcpu-ubuntu-2404' || 'ubuntu-24.04' }}
     timeout-minutes: 5
     outputs:
       rust: ${{ steps.scope.outputs.rust }}
@@ -167,7 +167,7 @@ jobs:
     if: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
             && (github.event.action != 'edited' || github.event.changes.base.ref.from != '')
             && !(github.event.action == 'labeled' && github.event.label.name != 'ready-to-land' && github.event.label.name != 'full-ci') }}
-    runs-on: ${{ github.repository_owner == 'manaflow-ai' && 'cmux-lane-host-linux' || 'ubuntu-24.04' }}
+    runs-on: ${{ github.repository_owner == 'manaflow-ai' && 'blacksmith-2vcpu-ubuntu-2404' || 'ubuntu-24.04' }}
     timeout-minutes: 14
     permissions:
       statuses: write
@@ -203,7 +203,7 @@ jobs:
   go:
     needs: changes
     if: ${{ needs.changes.outputs.go == 'true' }}
-    runs-on: ${{ github.repository_owner == 'manaflow-ai' && 'cmux-lane-host-linux' || 'ubuntu-24.04' }}
+    runs-on: ${{ github.repository_owner == 'manaflow-ai' && 'blacksmith-4vcpu-ubuntu-2404' || 'ubuntu-24.04' }}
     timeout-minutes: 15
 
     steps:
@@ -235,7 +235,7 @@ jobs:
   scripts:
     needs: changes
     if: ${{ needs.changes.outputs.code == 'true' }}
-    runs-on: ${{ github.repository_owner == 'manaflow-ai' && 'cmux-lane-host-linux' || 'ubuntu-24.04' }}
+    runs-on: ${{ github.repository_owner == 'manaflow-ai' && 'blacksmith-8vcpu-ubuntu-2404' || 'ubuntu-24.04' }}
     timeout-minutes: 15
 
     steps:
@@ -671,7 +671,7 @@ jobs:
   mini-python-tests:
     needs: changes
     if: ${{ needs.changes.outputs.code == 'true' }}
-    runs-on: ${{ github.repository_owner == 'manaflow-ai' && 'cmux-lane-host-linux' || 'ubuntu-24.04' }}
+    runs-on: ${{ github.repository_owner == 'manaflow-ai' && 'blacksmith-8vcpu-ubuntu-2404' || 'ubuntu-24.04' }}
     timeout-minutes: 15
     steps:
       - name: Check out repository
@@ -706,7 +706,7 @@ jobs:
   runner-tests:
     needs: changes
     if: ${{ needs.changes.outputs.runner == 'true' }}
-    runs-on: ${{ github.repository_owner == 'manaflow-ai' && 'cmux-lane-host-linux' || 'ubuntu-24.04' }}
+    runs-on: ${{ github.repository_owner == 'manaflow-ai' && 'blacksmith-8vcpu-ubuntu-2404' || 'ubuntu-24.04' }}
     timeout-minutes: 15
     strategy:
       fail-fast: false
@@ -738,7 +738,7 @@ jobs:
   glaeda-gh-tests:
     needs: changes
     if: ${{ needs.changes.outputs.gh == 'true' }}
-    runs-on: ${{ github.repository_owner == 'manaflow-ai' && 'cmux-lane-host-linux' || 'ubuntu-24.04' }}
+    runs-on: ${{ github.repository_owner == 'manaflow-ai' && 'blacksmith-8vcpu-ubuntu-2404' || 'ubuntu-24.04' }}
     timeout-minutes: 15
     strategy:
       fail-fast: false
@@ -773,7 +773,7 @@ jobs:
   lint:
     needs: changes
     if: ${{ needs.changes.outputs.rust == 'true' }}
-    runs-on: ${{ github.repository_owner == 'manaflow-ai' && 'cmux-lane-host-linux' || 'ubuntu-24.04' }}
+    runs-on: ${{ github.repository_owner == 'manaflow-ai' && 'blacksmith-16vcpu-ubuntu-2404' || 'ubuntu-24.04' }}
     timeout-minutes: 15
     # Line tables are for local debugging; in CI they only make the target dir, every cache restore and each test
     # binary's link bigger. The environment, not ~/.cargo/config.toml: local_install_build_execution's tests refuse
@@ -859,7 +859,7 @@ jobs:
   test:
     needs: changes
     if: ${{ needs.changes.outputs.rust == 'true' }}
-    runs-on: ${{ github.repository_owner == 'manaflow-ai' && 'cmux-lane-host-linux' || 'ubuntu-24.04' }}
+    runs-on: ${{ github.repository_owner == 'manaflow-ai' && 'blacksmith-16vcpu-ubuntu-2404' || 'ubuntu-24.04' }}
     timeout-minutes: 15
     # Line tables are for local debugging; in CI they only make the target dir, every cache restore and each test
     # binary's link bigger. The environment, not ~/.cargo/config.toml: local_install_build_execution's tests refuse
@@ -920,7 +920,7 @@ jobs:
   cli:
     needs: changes
     if: ${{ needs.changes.outputs.rust == 'true' }}
-    runs-on: ${{ github.repository_owner == 'manaflow-ai' && 'cmux-lane-host-linux' || 'ubuntu-24.04' }}
+    runs-on: ${{ github.repository_owner == 'manaflow-ai' && 'blacksmith-16vcpu-ubuntu-2404' || 'ubuntu-24.04' }}
     timeout-minutes: 15
 
     steps:
@@ -1066,7 +1066,7 @@ jobs:
         include:
           - runner: "${{ github.repository_owner == 'manaflow-ai' && 'blacksmith-6vcpu-macos-15' || 'macos-15' }}"
             target: aarch64-apple-darwin
-          - runner: "${{ github.repository_owner == 'manaflow-ai' && 'cmux-lane-host-linux' || 'ubuntu-24.04' }}"
+          - runner: "${{ github.repository_owner == 'manaflow-ai' && 'blacksmith-8vcpu-ubuntu-2404' || 'ubuntu-24.04' }}"
             target: x86_64-unknown-linux-gnu
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
@@ -1099,7 +1099,7 @@ jobs:
   # since any script or workflow can add a loop.
   polling-guard:
     needs: changes
-    runs-on: ${{ github.repository_owner == 'manaflow-ai' && 'cmux-lane-host-linux' || 'ubuntu-24.04' }}
+    runs-on: ${{ github.repository_owner == 'manaflow-ai' && 'blacksmith-4vcpu-ubuntu-2404' || 'ubuntu-24.04' }}
     timeout-minutes: 5
     steps:
       - name: Check out repository
@@ -1121,7 +1121,7 @@ jobs:
             && (github.event.action != 'edited' || github.event.changes.base.ref.from != '')
             && !(github.event.action == 'labeled' && github.event.label.name != 'ready-to-land' && github.event.label.name != 'full-ci') }}
     needs: [changes, go, scripts, mini-python-tests, runner-tests, glaeda-gh-tests, lint, lint-macos, test, cli, fleet-cas-build, polling-guard]
-    runs-on: ${{ github.repository_owner == 'manaflow-ai' && 'cmux-lane-host-linux' || 'ubuntu-24.04' }}
+    runs-on: ${{ github.repository_owner == 'manaflow-ai' && 'blacksmith-4vcpu-ubuntu-2404' || 'ubuntu-24.04' }}
     timeout-minutes: 5
     steps:
       - name: Require every Verify job
