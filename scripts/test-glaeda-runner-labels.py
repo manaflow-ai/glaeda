@@ -15,11 +15,11 @@ import glaeda_runner_labels as rl  # noqa: E402
 HEAD = "name: x\non: push\njobs:\n"
 
 
-def check(body: str, allowed: dict[tuple[str, str], str] | None = None) -> list[str]:
+def check(body: str, allowed: dict[tuple[str, str], str] | None = None, private: bool = False) -> list[str]:
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp) / "w.yml"
         path.write_text(HEAD + body, encoding="utf-8")
-        return rl.violations([path], allowed or {})
+        return rl.violations([path], allowed or {}, private)
 
 
 class Refuses(unittest.TestCase):
@@ -109,7 +109,7 @@ class Accepts(unittest.TestCase):
             "  b:\n"
             "    runs-on: blacksmith-16vcpu-ubuntu-2404-arm  # was ubuntu-24.04\n"
             "  d:\n"
-            "    runs-on: ${{ github.repository_owner == 'manaflow-ai' && 'cmux-lane-host-linux' || 'ubuntu-24.04' }}\n"
+            "    runs-on: ${{ github.repository_owner == 'manaflow-ai' && 'blacksmith-16vcpu-ubuntu-2404' || 'ubuntu-24.04' }}\n"
             "  e:\n"
             "    strategy:\n      matrix:\n        include:\n"
             "          - runner: \"${{ github.repository_owner == 'manaflow-ai' && 'blacksmith-6vcpu-macos-15' || 'macos-15' }}\"\n"
@@ -127,12 +127,59 @@ class Accepts(unittest.TestCase):
         self.assertEqual(check(body), [])
 
 
-class FleetLabel(unittest.TestCase):
-    def test_the_owner_form_refuses_a_blacksmith_linux_label(self) -> None:
-        # Leo, 2026-11-29: "yeah generally don't keep teh bullshit labels around anymore anywhere": the fork's Linux
-        # jobs run on our own cmux-lane-host-linux runners, so Blacksmith Linux in the owner form is a finding.
+class PrivateExemption(unittest.TestCase):
+    # coordinator, quoting Leo: "For these approvals, I mostly want to just make sure no outsiders can somehow hijack
+    # the things." Outsiders open pull requests only on a public repository, so a private one may name our labels.
+    BODY = "  d:\n    runs-on: cmux-fleet-linux-x64\n"
+
+    def test_a_private_repository_may_name_our_labels_and_a_public_one_may_not(self) -> None:
+        self.assertEqual(check(self.BODY, private=True), [])
+        self.assertTrue(check(self.BODY, private=False))
+
+    def test_visibility_fails_closed_to_public(self) -> None:
+        import os
+        from unittest import mock
+        with mock.patch.dict(os.environ, {}, clear=True):
+            self.assertFalse(rl.repo_is_private())
+            self.assertFalse(rl.repo_is_private(""))
+        self.assertFalse(rl.repo_is_private("not a repo; rm"))
+        self.assertFalse(rl.repo_is_private("manaflow-ai/this-repo-does-not-exist-0"))
+
+
+class OwnedLabel(unittest.TestCase):
+    """glaeda#51, 2026-12-06: the fork's Verify (run 47282127530) queued for days on cmux-lane-host-linux while four
+    such runners sat idle: our runner groups refuse public repositories. Leo: put them on Blacksmith."""
+
+    def test_our_own_label_in_a_public_job_never_starts(self) -> None:
+        for body in (
+            "  d:\n    runs-on: ${{ github.repository_owner == 'manaflow-ai' && 'cmux-lane-host-linux' || 'ubuntu-24.04' }}\n",
+            "  d:\n    if: github.repository == 'manaflow-ai/glaeda'\n    runs-on: cmux-lane-host-linux\n",
+            "  d:\n    runs-on: [self-hosted, cmux-fleet-linux-x64]\n",
+            "  d:\n    strategy:\n      matrix:\n        include:\n          - runner: cmux-gcp-gate-jit-x64\n"
+            "    runs-on: ${{ matrix.runner }}\n",
+        ):
+            with self.subTest(body=body):
+                self.assertTrue(any("our own runner label" in p for p in check(body)), check(body))
+        # an allowlist entry never excuses it
+        body = "  d:\n    runs-on: cmux-lane-host-linux\n"
+        self.assertEqual(len(check(body, {("w.yml", "d"): "reason"})), 2)  # the finding, and the stale entry
+
+    def test_a_job_gated_to_a_private_home_may_name_one(self) -> None:
+        body = ("  p:\n    needs: build\n    runs-on: cmux-fleet-linux-x64\n"
+                "    if: github.repository == 'manaflow-ai/cmux-ci' && github.ref == 'refs/heads/main'\n"
+                "    steps:\n      - run: echo cmux-fleet-linux-x64\n")
+        self.assertEqual(check(body), [])
+
+    def test_the_owner_form_takes_blacksmith_linux(self) -> None:
         body = "  d:\n    runs-on: ${{ github.repository_owner == 'manaflow-ai' && 'blacksmith-4vcpu-ubuntu-2404' || 'ubuntu-24.04' }}\n"
-        self.assertEqual(len(check(body)), 1)
+        self.assertEqual(check(body), [])
+
+    def test_no_workflow_names_our_label_where_it_cannot_run(self) -> None:
+        if rl.repo_is_private():
+            self.skipTest("a private repository may name its own labels")
+        for path in rl.workflow_files([]):
+            with self.subTest(path=path.name):
+                self.assertEqual(rl.owned_jobs(path), {})
 
 
 class Repository(unittest.TestCase):
@@ -149,15 +196,20 @@ class Repository(unittest.TestCase):
         for path in rl.workflow_files([]):
             text = path.read_text(encoding="utf-8")
             if "github.repository == 'manaflow-ai/glaeda'" in text:
-                self.assertEqual(rl.hosted_jobs(path), {}, path.name)
+                # a job holding a fork secret runs on GitHub's own runner, never third-party (FORK_SECRET)
+                rest = {j for j in rl.hosted_jobs(path)
+                        if not rl.HOSTED_ALLOWED.get((path.name, j), "").startswith(rl.FORK_SECRET)}
+                self.assertEqual(rest, set(), path.name)
 
     def test_an_allowlisted_job_never_runs_in_the_fleet_fork(self) -> None:
-        # The fork has Blacksmith, so an entry is either gated to this repository or measures the hosted image.
+        # The fork has Blacksmith, so an entry is gated to this repository, measures the hosted image, or holds a fork
+        # secret (FORK_SECRET), which never runs on Blacksmith.
         for (name, job), reason in rl.HOSTED_ALLOWED.items():
             with self.subTest(job=f"{name}:{job}"):
                 text = (rl.workflow_files([])[0].parent / name).read_text(encoding="utf-8")
                 gated = "github.repository == 'teamleaderleo/glaeda'" in text
-                self.assertTrue(gated or reason in (rl.HOSTED_ON_PURPOSE, rl.HOSTED_PROBE), reason)
+                fork_secret = reason.startswith(rl.FORK_SECRET) and "github.repository == 'manaflow-ai/glaeda'" in text
+                self.assertTrue(gated or fork_secret or reason in (rl.HOSTED_ON_PURPOSE, rl.HOSTED_PROBE), reason)
 
     def test_every_main_head_is_verified_in_the_fork_and_not_here(self) -> None:
         # The fork's Verify at a commit is its check of record in both repositories (scripts/glaeda-gh
