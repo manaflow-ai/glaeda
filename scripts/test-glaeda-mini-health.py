@@ -446,6 +446,21 @@ class NodeEligibility(unittest.TestCase):
         mini._hook.node_answer = lambda fleet_class: 1 / 0
         self.assertIsNone(mini.node_refusal(), "a hook that cannot answer is no finding")
 
+    def test_a_receipt_on_another_xcode_names_the_repair(self) -> None:
+        """2026-12-07: a mini runs Xcode 27.2 but adopts the October 26.6 class receipt."""
+        started = ("exec /usr/bin/python3 hook job-started --allowed-owner manaflow-ai "
+                   "--require-eligible --fleet-class m6-16")
+        mini, _ = self.mini(started)
+        why = ("node not eligible (toolchain drifted from the m6-16 class receipt: xcodeVersion '27.2' != '26.6'; "
+               "xcodeBuild '27B52' != '17F113'; macosSdkVersion '27.2' != '26.5')")
+        mini._hook.node_answer = lambda fleet_class: (why, {}, False)
+        found = health.check_node_eligibility(mini)[0]
+        self.assertEqual((found["id"], found["severity"]), ("class_receipt_xcode_drift:m6-16", "error"))
+        self.assertIn("glaeda-mini-fleet repair", found["note"])
+        mini._hook.node_answer = lambda fleet_class: (
+            "node not eligible (toolchain drifted from the m6-16 class receipt: rustcVersion 'a' != 'b')", {}, False)
+        self.assertEqual(health.check_node_eligibility(mini)[0]["id"], "node_ineligible", "not an Xcode drift")
+
     def test_a_launchctl_that_does_not_answer_is_not_an_unloaded_runner(self) -> None:
         agents = self.home / "Library/LaunchAgents"
         agents.mkdir(parents=True)

@@ -132,6 +132,9 @@ Each run checks, as the runner user and without sudo:
                                      runner user with `rustup toolchain install ... --profile minimal`, then the
                                      next health pass revalidates the hook. Only the exact version/triple from the
                                      refusal is accepted; receipt/enrollment failures remain operator-owned.
+  class_receipt_xcode_drift:<class>  the runner hook refuses because the probed xcodeBuild differs from the adopted
+                                     class receipt's: the host missed a class upgrade onto a new Xcode. Reported
+                                     only; the operator's `glaeda-mini-fleet repair HOST --yes` re-adopts.
   node_ineligible                    the runner hook's node_refusal, for the fleet class its job-started hook requires
                                      (--require-eligible --fleet-class), names a reason, so job-started refuses every
                                      job here (a missing staged generation, a receipt that does not validate, a node
@@ -349,6 +352,11 @@ TAILSCALE_WAIT_S = 60
 TOOLCHAIN_OFF_PATH = "is not on the job PATH"  # glaeda-cmux-runner-hook's: a tool installed but off the PATH
 RUST_TOOLCHAIN_RE = re.compile(r"rust toolchain ([0-9]+\.[0-9]+\.[0-9]+-[A-Za-z0-9][A-Za-z0-9.-]*) is not installed")
 RUST_TOOLCHAIN_MAX_S = 900
+# class_receipt_xcode_drift: the runner hook's drift refusal naming xcodeBuild. 2026-12-07: a light mini (Xcode 26.6
+# removed, 27.2 installed) still adopted its October 26.6 class receipt after the class
+# acceptance moved to 27.2; the gate held every GUI listener and this reported only the
+# generic node_ineligible, whose remedy (restage or re-enroll) named neither the cause nor the repair.
+RECEIPT_XCODE_DRIFT_RE = re.compile(r"toolchain drifted from the ([A-Za-z0-9][A-Za-z0-9._-]*) class receipt: [^)]*\bxcodeBuild ")
 # The newest of these lines decides: the signature alone means a session teardown that never finished.
 WEDGE_SIGNATURE = "XCIDESession is responsible for cleaning up its socket"
 SESSION_LINES = (WEDGE_SIGNATURE, "Closing session", "Tearing down", "Created session")
@@ -2243,6 +2251,15 @@ def check_node_eligibility(mini: Mini) -> list[dict[str, Any]]:
         toolchain = match.group(1)
         return [finding(f"node_toolchain_missing:{toolchain}", "error", why, "pending",
                         f"rustup will install the exact missing toolchain {toolchain}; no receipt or enrollment state is changed")]
+    match = RECEIPT_XCODE_DRIFT_RE.search(why)
+    if match:
+        return [finding(f"class_receipt_xcode_drift:{match.group(1)}", "error",
+                        f"{why}: this host still adopts a {match.group(1)} class receipt accepted on another Xcode "
+                        "than the one it runs (a class upgrade that skipped it), so the gate holds every listener",
+                        "impossible",
+                        "on the operator Mac: glaeda-mini-fleet repair <host> --yes renews it onto the manifest's "
+                        "candidate and re-adopts the class acceptance recorded for its Xcode; never hand-edit the "
+                        "receipt (docs/CMUX_FLEET_ENROLLMENT.md)")]
     return [finding("node_ineligible", "error", why, "impossible",
                     "job-started refuses every job here; restage the class receipt's generation or re-enroll "
                     "(docs/CMUX_FLEET_ENROLLMENT.md)")]
