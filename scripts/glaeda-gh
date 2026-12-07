@@ -44551,22 +44551,29 @@ def cmd_runners(scope: str, label: str | None, as_json: bool) -> int:
         runners += [r for r in org if r.get("name") not in have]
     else:
         raise WatchError("runners takes OWNER or OWNER/REPO")
-    online = [r for r in runners if r.get("status") == "online" and (not label or label in r.get("labels", []))]
+    # 2026-12-07: `--label cmux-gui` printed "2 online of 1010 registered": the online count was the label's but
+    # the total was every registration in the scope, and a helper chased a dead GUI pool for 5 h while 1 of 3
+    # cmux-gui runners was online. The total is the label's registrations; the scope's own total is `inScope`.
+    labelled = [r for r in runners if not label or label in r.get("labels", [])]
+    online = [r for r in labelled if r.get("status") == "online"]
     labels: dict[str, dict[str, int]] = {}
-    for r in online:
+    for r in labelled:
+        up = r.get("status") == "online"
         for name in r.get("labels") or []:
-            row = labels.setdefault(name, {"online": 0, "busy": 0})
-            row["online"] += 1
-            row["busy"] += bool(r.get("busy"))
-    doc = {"scope": scope, "scopes": scopes, "label": label, "runners": len(runners), "online": len(online),
+            row = labels.setdefault(name, {"online": 0, "busy": 0, "registered": 0})
+            row["registered"] += 1
+            row["online"] += up
+            row["busy"] += bool(up and r.get("busy"))
+    doc = {"scope": scope, "scopes": scopes, "label": label, "runners": len(labelled), "inScope": len(runners),
+           "online": len(online),
            "busy": sum(1 for r in online if r.get("busy")), "labels": labels,
            "busyRunners": sorted(r["name"] for r in online if r.get("busy"))}
     if unread:
         doc["unread"] = unread
     if unknown:
         # the repo rows alone are a lower bound, kept under their own name; the totals are unknown
-        doc.update(online=None, busy=None, runners=None, labels={}, busyRunners=None, unknown=unknown,
-                   repoOnly={"runners": len(runners), "online": len(online), "labels": labels,
+        doc.update(online=None, busy=None, runners=None, inScope=None, labels={}, busyRunners=None, unknown=unknown,
+                   repoOnly={"runners": len(labelled), "online": len(online), "labels": labels,
                              "busyRunners": doc["busyRunners"]})
     if as_json:
         print(json.dumps(doc, sort_keys=True))
@@ -44577,10 +44584,13 @@ def cmd_runners(scope: str, label: str | None, as_json: bool) -> int:
         if online:
             print(f"  repo runners alone (a lower bound): {len(online)} listening")
         return EXIT_OK
-    print(f"{scope}: {doc['online']} online of {doc['runners']} registered, {doc['busy']} busy"
-          + (f" (label {label})" if label else "") + f" [read: {read}]" + (f" [{unread}]" if unread else ""))
+    print(f"{scope}: {doc['online']} online of {doc['runners']} registered"
+          + (f" with label {label}" if label else "") + f", {doc['busy']} busy"
+          + (f" ({len(runners)} registrations in scope)" if label else "")
+          + f" [read: {read}]" + (f" [{unread}]" if unread else ""))
     for name, row in sorted(labels.items(), key=lambda kv: (-kv[1]["online"], kv[0])):
-        print(f"  {name:48} {row['busy']:4} busy {row['online'] - row['busy']:4} idle")
+        print(f"  {name:48} {row['online']:4}/{row['registered']:<4} online {row['busy']:4} busy"
+              f" {row['online'] - row['busy']:4} idle")
     return EXIT_OK
 
 
