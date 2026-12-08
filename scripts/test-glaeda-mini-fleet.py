@@ -1502,7 +1502,7 @@ def preflight_text(user: str = "builder", brew_owner: str | None = "builder", zi
                    brew_python3: bool = True, glaeda_lacking: str | None = "", glaeda_dirty: int = 0,
                    pins: tuple[str, ...] = ("rustup|pinned", "zig|pinned", "python@3.13|pinned"),
                    brew_dir: str | None = None, gh: str | None = "/opt/homebrew/bin/gh", secrets: tuple[str, ...] = (),
-                   git: str | None = "/usr/bin/git", submodule_skipped: bool = False,
+                   git: str | None = "/usr/bin/git", submodule_skipped: bool = False, brew_tools: tuple[str, ...] = (),
                    **probe: object) -> str:
     """A probe plus preflight section for a host that is ready unless told otherwise."""
     lines = [probe_text(**probe).rstrip("\n").replace("user\tbuilder", f"user\t{user}"), READY_XCODE.rstrip("\n")]
@@ -1554,6 +1554,7 @@ def preflight_text(user: str = "builder", brew_owner: str | None = "builder", zi
     if brew_owner:
         lines.append(f"pf_brew_owner\t{brew_owner}")
         lines += [f"pf_brew_formula\t{pin}" for pin in pins]
+        lines += [f"pf_brew_tool\t{tool}" for tool in brew_tools]
     elif brew_dir:
         lines.append(f"pf_brew_dir\t{brew_dir}")
     if update_running:
@@ -4117,6 +4118,66 @@ def on_candidate(staged: bool = True, generation: str = OLD_GEN, state: str = "e
     return preflight_text(candidate=f"{NEW[:12]}|{'yes' if staged else 'no'}|{'yes' if staged else 'no'}",
                           candidate_generation=NEW_GEN if staged else None, enroll_state=state,
                           enroll_generation=generation, **kwargs)
+
+
+class ClassBrewToolTests(unittest.TestCase):
+    """2026-12-08: Homebrew upgraded git to 2.56.1 on five minis of one class while its receipt names "git version
+    2.56.0", so their class renew failed. Preflight now holds every Homebrew tool a receipt names at its version."""
+
+    RECEIPT = {"fleetClass": "m4pro-48", "receiptSha256": RECEIPT_SHA,
+               "toolchain": {"gitVersion": "git version 2.56.0", "zigVersion": "0.16.0",
+                             "rustupVersion": "rustup 1.29.1 (2026-08-13)\ninfo: This is the version for the rustup"}}
+
+    def result(self, *tools: str) -> dict:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = pinned_manifest(tmp)
+            Path(tmp, "m4pro-48.json").write_text(json.dumps(self.RECEIPT))
+            manifest = mf.load_manifest(path)
+            text = on_candidate(generation=NEW_GEN, brew_tools=tools)
+            return mf.preflight_host(manifest, "build-mini-1", observed(**{"build-mini-1": text})["hosts"]["build-mini-1"])
+
+    def test_receipt_versions_are_read_from_its_toolchain_strings(self) -> None:
+        self.assertEqual([mf.receipt_tool_version(v) for v in self.RECEIPT["toolchain"].values()],
+                         ["2.56.0", "0.16.0", "1.29.1"])
+        self.assertEqual((mf.keg_version("2.56.0_1"), mf.keg_version("2.56.1")), ("2.56.0", "2.56.1"))
+
+    def test_an_upgraded_git_is_relinked_and_pinned_to_the_receipts_installed_keg(self) -> None:
+        result = self.result("git|git|2.56.1||2.56.0_1,2.56.1", "zig|zig@0.16|0.16.0|0.16.0|0.16.0",
+                             "rustup|rustup|1.29.1_1|1.29.1_1|1.29.1_1")
+        check = result["checks"]["class_tools"]
+        self.assertEqual((check["state"], check["group"], result["ready"]), ("fail", "self", False), check)
+        self.assertEqual(check["action"]["kegs"], [["git", "2.56.0_1"]])
+        mine, _ = mf.planned_actions(result)
+        keg = next(a for a in mine if a["kind"] == "brew_keg")
+        self.assertIn("link and pin the class receipt's git 2.56.0_1", mf.describe(keg))
+        script = "\n".join(mf.brew_keg_commands("builder", keg["kegs"], False))
+        self.assertIn("HOMEBREW_DEV_CMD_RUN=1 /opt/homebrew/bin/brew ruby", script)  # developer mode stays off
+        self.assertIn("-- git 2.56.0_1", script)
+        self.assertIn("/usr/bin/perl -e \"$brew_bound\"", script)  # bounded like every brew call
+        self.assertIn("../../../Cellar/git/2.56.0_1", script)  # verified pinned afterwards
+        subprocess.run(["bash", "-n"], input=script, text=True, check=True)
+        as_owner = "\n".join(mf.brew_keg_commands("admin", keg["kegs"], True))
+        self.assertIn("sudo -H -u admin /usr/bin/perl", as_owner)
+
+    def test_a_linked_but_unpinned_receipt_keg_is_pinned(self) -> None:
+        check = self.result("zig|zig@0.16|0.16.0||0.16.0")["checks"]["class_tools"]
+        self.assertEqual((check["state"], check["action"]["kegs"]), ("fail", [["zig@0.16", "0.16.0"]]))
+
+    def test_the_receipts_version_pinned_and_linked_passes(self) -> None:
+        result = self.result("git|git|2.56.0_1|2.56.0_1|2.56.0_1,2.56.1", "zig|zig@0.16|0.16.0|0.16.0|0.16.0")
+        self.assertEqual(result["checks"]["class_tools"]["state"], "ok", result["checks"]["class_tools"])
+        self.assertEqual(self.result()["checks"]["class_tools"]["state"], "ok")  # Xcode's git: nothing to hold
+
+    def test_no_keg_of_the_receipts_version_needs_a_person_and_installs_nothing(self) -> None:
+        check = self.result("git|git|2.56.1|2.56.1|2.56.1")["checks"]["class_tools"]
+        self.assertEqual((check["state"], check["group"], "action" in check), ("fail", "person", False), check)
+        self.assertIn("git 2.56.0 (installed: 2.56.1)", check["detail"])
+
+    def test_unsafe_kegs_are_refused(self) -> None:
+        with self.assertRaises(mf.Failure):
+            mf.brew_keg_commands("builder", [["git", "2.56.0; rm -rf /"]], False)
+        with self.assertRaises(mf.Failure):
+            mf.brew_keg_commands("builder; id", [["git", "2.56.0"]], False)
 
 
 class PinnedRustTests(unittest.TestCase):

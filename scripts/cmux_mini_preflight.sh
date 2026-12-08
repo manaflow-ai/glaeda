@@ -9,6 +9,7 @@
 #   CANDIDATE_PIN   the Glaeda candidate source commit the fleet manifest (or glaeda-mini-fleet upgrade) pins, or empty
 #   ENROLL_FLAGS    the glaeda-mini-enroll options onboarding passes, space separated
 #   PIN_FORMULAS    the Homebrew formulas class receipts pin, space separated
+#   CLASS_BREW_TOOLS the workload tools a class receipt names a version of (git rustup zig), space separated
 #   POOL_USER       the member's overrides.runner.poolUser (the account its PR pool runners run as), or empty;
 #                   when set, the secrets walk is repeated read-only as that user through sudo -n (cmuxterm-hq#18007)
 # Emits "key<TAB>value" lines like the probe. Installs, downloads and writes nothing: rustup runs with
@@ -174,6 +175,17 @@ if [ -x "$hb/bin/brew" ]; then
   for f in $PIN_FORMULAS; do
     [ -d "$hb/Cellar/$f" ] || continue
     [ -L "$hb/var/homebrew/pinned/$f" ] && e pf_brew_formula "$f|pinned" || e pf_brew_formula "$f|unpinned"
+  done
+  # The keg behind each class-receipt tool the workload PATH takes from Homebrew (/opt/homebrew/bin comes first):
+  # tool|formula|linked keg|pinned keg|installed kegs (comma separated). A receipt names the tool's version string,
+  # so a Homebrew upgrade that links a newer keg (git 2.56.0 -> 2.56.1, 2026-12-08) breaks the class renew.
+  for t in $CLASS_BREW_TOOLS; do
+    real=$(/usr/bin/perl -MCwd=abs_path -e 'my $p = abs_path(shift); print $p // ""' "$hb/bin/$t" 2>/dev/null)
+    case "$real" in "$hb/Cellar/"*/*/*) ;; *) continue ;; esac
+    rest=${real#"$hb/Cellar/"}; f=${rest%%/*}; rest=${rest#*/}; keg=${rest%%/*}
+    pin=$(readlink "$hb/var/homebrew/pinned/$f" 2>/dev/null || true)
+    kegs=$(ls "$hb/Cellar/$f" 2>/dev/null | tr '\n' ',')
+    e pf_brew_tool "$t|$f|$keg|${pin##*/}|${kegs%,}"
   done
 elif [ -d "$hb" ]; then
   # partial: an interrupted homebrew_fetch (git init done, no brew yet), which fix resumes.
