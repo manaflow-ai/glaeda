@@ -2981,6 +2981,8 @@ class FixLibraryTests(unittest.TestCase):
         # (an rm command, not the "rm " that ends -downloadPlatform)
         self.assertEqual([line.strip() for line in body if re.search(r"(^|[\s;('])rm ", line) and "rm -r" not in line],
                          ["""trap 'rm -f "$HOME/.local/state/glaeda/mini-fleet/step.lock/pid"; rmdir "$HOME/.local/state/glaeda/mini-fleet/step.lock" 2>/dev/null || true' EXIT""",
+                          # cmux_rescue's scratch index file (mktemp)
+                          """trap 'rm -f "$idx"' RETURN""",
                           'rm -f "$(held_dir)/$(basename "$dir")"',
                           'rm -f "$(held_dir)/$(basename "$dir")"'])
         # ...and perl's unlink of the drain waiter entry ios_runtime itself published, and host_drain's own entry.
@@ -4889,10 +4891,13 @@ class RepairCheckoutTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             origin, home = self.setup_repos(tmp)
             cmux = home / "cmux"
+            # the ignore rule is committed: a rescued untracked .gitignore is cleaned with the tree, and built/ would show
+            (cmux / ".gitignore").write_text("built/\n")
+            self.git("add", ".gitignore", cwd=cmux)
+            self.git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "ignore built", cwd=cmux)
             before = self.git("rev-parse", "HEAD", cwd=cmux)
             (cmux / "f").write_text("mine")
             (cmux / "new.txt").write_text("untracked")
-            (cmux / ".gitignore").write_text("built/\n")
             (cmux / "built").mkdir()
             (cmux / "built/kit").write_text("ignored build output stays")
             nested = cmux / "repos/o/h"
