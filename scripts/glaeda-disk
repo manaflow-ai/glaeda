@@ -10773,11 +10773,25 @@ def superseded_bundles(listed: dict[str, str], root: Path) -> set[str]:
     return out
 
 
-def prune_mirror_archive(today: str | None = None, in_use=lambda p: False) -> int:
+def archive_short_of_target(targets: dict[int, int] | None) -> bool:
+    """True while the pressure pass's target for the archive's filesystem is unmet: the host is under its floor and
+    the oldest undo bundles may go before their 30 days. False without targets (an idle pass trims by age only)."""
+    if not targets:
+        return False
+    try:
+        root = mirror_archive()
+        return root.stat().st_dev in targets and free_bytes(root)[0] < targets[root.stat().st_dev]
+    except OSError:
+        return False
+
+
+def prune_mirror_archive(today: str | None = None, in_use=lambda p: False, short=lambda: False) -> int:
     """Delete the archives manifest.jsonl lists whose expiry has passed, each only while it is a regular file
     with the sha256 the manifest recorded for it and nothing has it open (in_use); nothing the manifest does not
     list, nothing else in ~/archive. The file is renamed aside before it is hashed, so what is hashed is what goes;
-    one that does not match goes back."""
+    one that does not match goes back. `short()` true (a pressure pass under its floor): an unexpired archive goes
+    too, oldest first (the manifest is in write order), each under the same checks, until short() turns false;
+    a disk that fills is expected to clean itself, so the undo bundles stop at what the floor needs."""
     today = today or time.strftime("%Y-%m-%d")
     root, gone, kept = mirror_archive(), 0, []
     manifest = root / "manifest.jsonl"
@@ -10801,7 +10815,7 @@ def prune_mirror_archive(today: str | None = None, in_use=lambda p: False) -> in
             kept.append(line)
             continue
         f = root / name
-        if not MIRROR_BUNDLE_RE.fullmatch(name) or (expires >= today and name not in superseded):
+        if not MIRROR_BUNDLE_RE.fullmatch(name) or (expires >= today and name not in superseded and not short()):
             kept.append(line)
         elif not os.path.lexists(f):
             continue  # already gone: nothing to list
@@ -17117,7 +17131,7 @@ def apply(items: list[Item], families: dict[str, Family], receipt: Path,
         RUN.setdefault("archive_leftovers", []).extend(left)
     if any(f.mirror_idle_hours is not None for f in every):
         if not archive_root_why():
-            prune_mirror_archive(in_use=archive_in_use)
+            prune_mirror_archive(in_use=archive_in_use, short=lambda: archive_short_of_target(targets))
         if (expired := prune_foreign_archives(in_use=archive_in_use)):
             RUN.setdefault("archives_expired", []).extend(expired)
     lsof_at, lsof_items = time.monotonic(), 0
