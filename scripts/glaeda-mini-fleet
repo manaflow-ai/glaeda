@@ -47,7 +47,9 @@ relocatable CPython copied from this Mac into ~/.local, Homebrew git-fetched int
 brew install of rustup, zig and python@3.13 (then brew pin, as class receipts pin toolchain strings)
 with /opt/homebrew/bin/python3 linked to python3.13 for the workload PATH, and of gh (left unpinned:
 no receipt names it) for cmux CI jobs that call it, of git (unpinned) on a host whose policy sets
-git.source homebrew, Glaeda and its setup,
+git.source homebrew, the Homebrew keg of each tool its class receipt names a version of (git, rustup, zig:
+already installed at that version, linked over a newer one and pinned, so a Homebrew upgrade cannot break the
+class renew), Glaeda and its setup,
 ~/glaeda moved (clean fetch, detached checkout, refused when dirty) to --glaeda-ref or main's tip
 when its glaeda-mini-enroll lacks an option onboarding passes, rustup's default and pinned
 toolchains, the Metal toolchain, a declared iOS simulator runtime missing from the host (xcodebuild
@@ -306,7 +308,7 @@ SSH_HOST_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
 SSH_USER_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_-]{0,31}\Z")
 SSH_IDENTITY_RE = re.compile(r"(?:~|/)[A-Za-z0-9._+/@-]*\Z")
 LIST_KEYS = {"xcode_app", "xcode_ready", "disk", "launchd", "fleet_mtime", "ak_file", "ak_key",
-             "pf_tool", "pf_submodule", "pf_pmset", "pf_runner", "pf_brew_formula", "pf_secret",
+             "pf_tool", "pf_submodule", "pf_pmset", "pf_runner", "pf_brew_formula", "pf_brew_tool", "pf_secret",
              "pf_pool_secret",
              "ios_runtime", "ios_device", "fleet_cas_path", "fleet_cas_stat", "host_lock_owner"}
 # Same rule as scripts/cmux_fleet.py NODE_RE: an opaque cmux-* fleet node id.
@@ -350,6 +352,13 @@ BREW_UNPINNED = ("gh", "git")
 # unanswered privacy prompt, so actions/checkout took about 11 minutes there. Drop the key once the grant is made.
 GIT_SOURCES = ("homebrew", "system")
 HOMEBREW_GIT = "/opt/homebrew/bin/git"
+# The workload tools a class receipt names a version string of (its toolchain key), which /opt/homebrew/bin supplies
+# first on the workload PATH. Every host of the class must link and pin the Homebrew keg of exactly that version: on
+# 2026-12-08 Homebrew upgraded git to 2.56.1 on five minis of one class whose receipt names "git version 2.56.0",
+# and their class renew failed. A pin keeps `brew upgrade` off the keg; preflight's class_tools check
+# relinks and pins a keg of the receipt's version that is already installed (never installs one).
+CLASS_BREW_TOOLS = {"git": "gitVersion", "rustup": "rustupVersion", "zig": "zigVersion"}
+KEG_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+-]*\Z")
 # Files sshd reads by default (OpenSSH AuthorizedKeysFile); every other authorized_keys* is a copy.
 LIVE_KEY_FILES = ("authorized_keys", "authorized_keys2")
 # Reservations: a marker on the mini that every scheduler skips until it expires.
@@ -1153,6 +1162,10 @@ def parse_preflight(out: dict[str, Any]) -> dict[str, Any]:
         # state: empty (directories only), partial (an interrupted homebrew_fetch: a .git, no brew) or files.
         "brew_dir": None if brew_dir is None else {"owner": brew_dir[0], "state": brew_dir[1]},
         "brew_formulas": {f: state == "pinned" for f, _, state in (v.partition("|") for v in out["pf_brew_formula"])},
+        # tool -> the Homebrew keg its /opt/homebrew/bin entry resolves to, the pinned keg and every installed keg.
+        "brew_tools": {parts[0]: {"formula": parts[1], "linked": parts[2], "pinned": parts[3] or None,
+                                  "kegs": [k for k in parts[4].split(",") if k]}
+                       for parts in (v.split("|") for v in out.get("pf_brew_tool", [])) if len(parts) == 5},
         "cache_root": out.get("pf_cache_root") == "present",
         "enroll_state": out.get("pf_enroll_state"),
         "enroll_generation": out.get("pf_enroll_generation") or None,
@@ -2469,7 +2482,7 @@ DEFAULT_CMUX_ROOT = "~/cmux"  # where fix clones cmux on a mini
 # Columns of the preflight table, in the order onboarding meets them.
 PREFLIGHT_CHECKS = ("os", "xcode", "select", "licence", "launch", "metal", "simulator", "rust", "zig", "tools", "python", "python3",
                     "gh", "git", "cmux", "setup", "glaeda", "headless_sudo", "power", "disk", "update", "autoupdate", "candidate", "node", "enroll", "runner",
-                    "brew", "pins", "secrets")
+                    "brew", "pins", "class_tools", "secrets")
 # An unknown here means the bootstrap would refuse or cannot be predicted, so it blocks like a failure.
 # secrets is unknown only when a declared poolUser could not be read as (cmuxterm-hq#18007).
 UNKNOWN_BLOCKS = frozenset({"xcode", "select", "licence", "launch", "metal", "zig", "headless_sudo", "power", "disk",
@@ -2520,6 +2533,7 @@ def preflight_script(manifest: dict[str, Any], name: str) -> bytes:
         "CANDIDATE_PIN": operator_candidate_source(manifest, name),
         "ENROLL_FLAGS": " ".join(ENROLL_FLAGS),
         "PIN_FORMULAS": " ".join(BREW_FORMULAS),
+        "CLASS_BREW_TOOLS": " ".join(CLASS_BREW_TOOLS),
         "GIT_SOURCE": git_source(manifest, name),
         "POOL_USER": pool_user(manifest, name),
     }
@@ -2590,6 +2604,91 @@ def pool_secrets_check(put: Any, pf: dict[str, Any], pool: str, user: str, host:
         put("secrets", "info", "; ".join([ok, *notes]))
     else:
         put("secrets", "ok", ok)
+
+
+def receipt_tool_version(text: Any) -> str | None:
+    """2.56.0 from "git version 2.56.0", 1.29.1 from rustup's multi-line banner, 0.16.0 from zig's."""
+    match = re.search(r"(\d+\.\d+(?:\.\d+)*)", str(text or "").split("\n", 1)[0])
+    return match.group(1) if match else None
+
+
+def keg_version(keg: str) -> str:
+    """A Cellar keg's version without Homebrew's revision suffix: 2.56.0 for 2.56.0_1."""
+    return re.sub(r"_\d+\Z", "", keg)
+
+
+def class_receipt_tools(manifest: dict[str, Any], name: str) -> tuple[dict[str, str] | None, str]:
+    """{tool: version} the host's class receipt names for CLASS_BREW_TOOLS, or None and why there is none."""
+    recorded, why = class_acceptance(manifest, name)
+    if not recorded or "receipt" not in recorded:
+        return None, why if not recorded else f"class {manifest['hosts'][name]['hardware']} records no receipt file"
+    data, why = class_receipt_bytes(recorded, manifest["hosts"][name]["hardware"])
+    if data is None:
+        return None, why
+    declared = (json.loads(data).get("toolchain") or {})
+    return {tool: v for tool, key in CLASS_BREW_TOOLS.items() if (v := receipt_tool_version(declared.get(key)))}, "ok"
+
+
+def class_tools_check(put: Any, manifest: dict[str, Any], name: str, pf: dict[str, Any], owner: str | None,
+                      as_owner: str, brew_group: str) -> None:
+    """Every CLASS_BREW_TOOLS entry Homebrew supplies runs the class receipt's version, from a pinned keg."""
+    tools = pf.get("brew_tools")
+    if tools is None:
+        put("class_tools", "info", "the probe predates this check")
+        return
+    want, why = class_receipt_tools(manifest, name)
+    if want is None:
+        put("class_tools", "info", why)
+        return
+    relink: list[list[str]] = []
+    missing: list[str] = []
+    good: list[str] = []
+    for tool, version in sorted(want.items()):
+        seen = tools.get(tool)
+        if not seen:
+            continue  # not from Homebrew here (Xcode's git, a rustup elsewhere): nothing for Homebrew to hold
+        if keg_version(seen["linked"]) == version and seen["pinned"] == seen["linked"]:
+            good.append(f"{tool} {seen['linked']}")
+            continue
+        kegs = [k for k in seen["kegs"] if keg_version(k) == version]
+        if not kegs:
+            missing.append(f"{tool} {version} (installed: {', '.join(seen['kegs']) or 'none'})")
+            continue
+        keg = seen["linked"] if seen["linked"] in kegs else max(kegs, key=lambda k: (len(k), k))
+        relink.append([seen["formula"], keg])
+    if missing:
+        put("class_tools", "fail", f"no Homebrew keg of the class receipt's version: {'; '.join(missing)}",
+            f"{as_owner}brew install the receipt's version (the class receipt names it), then rerun preflight", "person")
+    elif relink:
+        shown = " ".join(f"{f} {k}" for f, k in relink)
+        put("class_tools", "fail", f"the class receipt's version is installed but not linked and pinned: {shown}",
+            f"{as_owner}link and pin {shown} (glaeda-mini-fleet fix)", brew_group,
+            {"kind": "brew_keg", "owner": owner, "kegs": relink})
+    else:
+        put("class_tools", "ok", ", ".join(good) or "none from Homebrew")
+
+
+def brew_keg_commands(owner: str, kegs: list[list[str]], as_owner: bool) -> list[str]:
+    """Link exactly the given Cellar kegs (formula, keg) over whatever keg of the formula is linked, point opt/ at
+    them and pin them there: `brew link` takes the newest keg and `brew pin` pins the newest, so neither can hold an
+    older one. Runs Homebrew's own Keg code through `brew ruby` with HOMEBREW_DEV_CMD_RUN set, so the host's
+    developer mode stays off (a bare `brew ruby` turns it on, and `brew update` then follows Homebrew's main)."""
+    if not SAFE_WORD_RE.fullmatch(owner) or not kegs or any(
+            len(pair) != 2 or not KEG_RE.fullmatch(pair[0]) or not KEG_RE.fullmatch(pair[1]) for pair in kegs):
+        raise Failure(f"refusing the keg link for owner {owner!r}, kegs {kegs}")
+    run = f"sudo -H -u {owner} " if as_owner else ""
+    ruby = ("ARGV.each_slice(2) { |f, v| kp = HOMEBREW_CELLAR/f/v; k = Keg.new(kp); "
+            "cur = HOMEBREW_LINKED_KEGS/f; now = cur.symlink? ? Utils::Path.resolved_path(cur) : nil; "
+            "Keg.new(now).unlink if now && now != kp; "
+            "k.link unless k.linked?; k.optlink; "
+            "pin = HOMEBREW_PINNED_KEGS/f; pin.unlink if pin.symlink?; HOMEBREW_PINNED_KEGS.mkpath; "
+            "pin.make_relative_symlink(kp); puts \"linked and pinned #{f} #{v}\" }")
+    args = " ".join(shlex.quote(word) for pair in kegs for word in pair)
+    return [f"brew_bound={shlex.quote(BREW_BOUND)}",
+            f"{run}/usr/bin/perl -e \"$brew_bound\" {BREW_COMMAND_TIMEOUT} env HOMEBREW_NO_AUTO_UPDATE=1 "
+            f"HOMEBREW_NO_ASK=1 HOMEBREW_DEV_CMD_RUN=1 /opt/homebrew/bin/brew ruby -e {shlex.quote(ruby)} -- {args}",
+            *(f'[ "$(readlink /opt/homebrew/var/homebrew/pinned/{f})" = ../../../Cellar/{f}/{k} ] || '
+              f'{{ echo "{f} {k} is not pinned after linking" >&2; exit 1; }}' for f, k in kegs)]
 
 
 def preflight_host(manifest: dict[str, Any], name: str, obs: dict[str, Any],
@@ -3083,6 +3182,7 @@ def preflight_host(manifest: dict[str, Any], name: str, obs: dict[str, Any],
                 f"{as_owner}brew pin {' '.join(unpinned)}", brew_group)
         else:
             put("pins", "ok", " ".join(pf.get("brew_formulas") or {}) or "none installed")
+        class_tools_check(put, manifest, name, pf, owner, as_owner, brew_group)
     # PR jobs run as the login user, so on a runner host every secret it can read is theirs. A host with no
     # runners (a dev-build worker) legitimately reads its own tokens as that user, which is only worth showing.
     # The manifest's accepted_secrets are risks the operator accepted (reviewed in cmuxterm-hq
@@ -3200,13 +3300,13 @@ def render_preflight(results: list[dict[str, Any]]) -> str:
 
 # The order fix runs a host's repairs in, so each runs after what it builds on.
 # The checkout comes after brew: a git.source homebrew host clones and walks it with the git brew installs.
-FIX_ORDER = ("xcode_share", "xcode_clone", "python", "homebrew_fetch", "brew", "python_link", "cmux_clone", "submodules",
+FIX_ORDER = ("xcode_share", "xcode_clone", "python", "homebrew_fetch", "brew", "brew_keg", "python_link", "cmux_clone", "submodules",
              "rust_default", "rust_channel", "glaeda", "glaeda_sync", "metal", "ios_runtime", "setup",
              "candidate")
 # What each repair needs to pass first (checks, or repairs made earlier in the same run).
 # glaeda-mini-setup builds glaeda-worktree-reclaim with cargo, under the Python enroll will use.
 FIX_NEEDS = {"metal": ("licence", "launch"), "ios_runtime": ("licence", "launch"), "setup": ("cmux", "licence", "launch", "metal", "zig"), "brew": ("brew",),
-             "python_link": ("brew",), "glaeda": ("python", "rust", "headless_sudo"),
+             "python_link": ("brew",), "brew_keg": ("brew",), "glaeda": ("python", "rust", "headless_sudo"),
              # git runs through the /usr/bin shim, which needs a selected, licensed developer directory.
              "homebrew_fetch": ("select", "licence"),
              # git.source homebrew: the checkout is cloned and walked with Homebrew's git, never Xcode's.
@@ -3220,7 +3320,7 @@ READ_ONLY_FUNCTIONS = {"candidate_check", "share_have", "share_source", "share_s
 # receipt adoption runs them beside the lent worker's host.lock (it never frees on a busy lent mini), reservations hold.
 LOCK_GATE = {"runner_hold": "reservation", "ios_runtime": "reservation", "runner_release": "none", "runner_kick": "none",
              "glaeda_sync": "reservation", "candidate_place": "reservation", "cmux_to_ref": "reservation"}
-SUDO_ORDER = ("select", "licence", "first_launch", "power", "autoupdate", "homebrew", "brew", "python_link")
+SUDO_ORDER = ("select", "licence", "first_launch", "power", "autoupdate", "homebrew", "brew", "brew_keg", "python_link")
 # Homebrew itself comes from a git fetch, never the brew.sh installer: that stalls on the Command Line Tools
 # softwareupdate the fleet does not need (the pinned Xcode is selected) and leaves an empty /opt/homebrew.
 HOMEBREW_REPO = "https://github.com/Homebrew/brew"
@@ -3406,6 +3506,8 @@ def describe(action: dict[str, Any], manifest: dict[str, Any] | None = None, nam
         return f"brew install {' '.join(shown)}{link}{pin}"
     if kind == "python_link":
         return f"link /opt/homebrew/bin/python3 to {BREW_PYTHON[1]}"
+    if kind == "brew_keg":
+        return "link and pin the class receipt's " + ", ".join(f"{f} {k}" for f, k in action["kegs"])
     if kind == "homebrew_fetch":
         return f"git fetch Homebrew/brew into /opt/homebrew (a peer's copy, else {HOMEBREW_REPO})"
     if kind == "glaeda_sync":
@@ -4045,7 +4147,7 @@ def run_repair(manifest: dict[str, Any], name: str, action: dict[str, Any], log:
             return False, f"{seed} cannot seed {thing} ({problem})"
         # Python, the candidate and Metal also have a path without a seed: this Mac, or the internet.
         note(log, f"{seed} cannot seed {thing} ({problem}); using the path without a seed")
-    if kind in {"xcode_clone", "brew", "python_link"}:  # none goes through the fix library's lock(), so ask first
+    if kind in {"xcode_clone", "brew", "brew_keg", "python_link"}:  # none goes through the fix library's lock(), so ask first
         code = routed_fix_call(name, user, "host_check", [], log, 120, route)
         if code:
             return False, held_or(code, None, "could not check the host lock and reservation")
@@ -4059,9 +4161,10 @@ def run_repair(manifest: dict[str, Any], name: str, action: dict[str, Any], log:
         return ship_python(name, user, action, log, route)
     if kind == "candidate":
         return stage_candidate(name, user, action, log, route, manifest)
-    if kind in {"brew", "python_link"}:
+    if kind in {"brew", "brew_keg", "python_link"}:
         lines = brew_commands(action["owner"], action["formulas"], False,
                               zig=action.get("zig_series")) if kind == "brew" else \
+            brew_keg_commands(action["owner"], action["kegs"], False) if kind == "brew_keg" else \
             python_link_commands(action["owner"], False)
         script = "\n".join(["set -euo pipefail", "cd /", *lines])
         code = routed_ssh_stream(name, user, "/bin/bash -c " + shlex.quote(script), log,
@@ -4341,6 +4444,9 @@ def sudo_plan_script(manifest: dict[str, Any], name: str, result: dict[str, Any]
             pin = f", then pin {' '.join(pinned)}" if pinned else ""
             lines.append(f"step 'Homebrew as {action['owner']}: {' '.join(action['formulas'])}{pin}'")
             lines += brew_commands(action["owner"], action["formulas"], True, as_root, zig=action.get("zig_series"))
+        elif kind == "brew_keg":
+            lines.append(f"step 'as {action['owner']}: {describe(action)}'")
+            lines += brew_keg_commands(action["owner"], action["kegs"], True)
         elif kind == "python_link":
             lines.append(f"step 'as {action['owner']}: link /opt/homebrew/bin/python3 to {BREW_PYTHON[1]}'")
             lines += python_link_commands(action["owner"], True)
