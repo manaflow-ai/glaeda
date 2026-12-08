@@ -1885,6 +1885,10 @@ class PreflightTests(unittest.TestCase):
     def test_power_disk_and_dirty_checkout(self) -> None:
         states = self.states(preflight_text(sleep=10, dirty=3))
         self.assertEqual((states["power"], states["cmux"]), ("fail", "fail"))
+        # local changes are saved to a rescue branch by the repair itself, never left for a person
+        cmux = self.result(preflight_text(dirty=3))["checks"]["cmux"]
+        self.assertEqual((cmux["group"], cmux["action"]["kind"]), ("self", "cmux_rescue"))
+        self.assertIn("rescue/", cmux["fix"])
         low = preflight_text().replace("disk\t/System/Volumes/Data|460|220", "disk\t/System/Volumes/Data|460|20")
         self.assertEqual(self.states(low)["disk"], "fail")
 
@@ -4874,6 +4878,62 @@ class RepairCheckoutTests(unittest.TestCase):
             self.assertEqual(out.returncode, 3)
             self.assertIn("no remote has", out.stderr)
             self.assertEqual(self.git("rev-parse", "HEAD", cwd=home / "cmux"), before)
+
+    def rescue(self, home: Path, host: str = "mini-9") -> subprocess.CompletedProcess:
+        script = "WORKLOAD_PATH=/usr/bin\n" + mf.FIX_LIBRARY.read_text() + f"\ncmux_rescue '~/cmux' {host}\n"
+        return subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=60,
+                              env={"HOME": os.fspath(home), "PATH": os.environ["PATH"]})
+
+    @unittest.skipUnless(shutil.which("git"), "needs git")
+    def test_local_changes_go_to_a_pushed_rescue_branch_before_the_tree_is_cleaned(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            origin, home = self.setup_repos(tmp)
+            cmux = home / "cmux"
+            before = self.git("rev-parse", "HEAD", cwd=cmux)
+            (cmux / "f").write_text("mine")
+            (cmux / "new.txt").write_text("untracked")
+            (cmux / ".gitignore").write_text("built/\n")
+            (cmux / "built").mkdir()
+            (cmux / "built/kit").write_text("ignored build output stays")
+            nested = cmux / "repos/o/h"
+            nested.mkdir(parents=True)
+            self.git("init", "-q", cwd=nested)
+            (nested / "r").write_text("a checkout of its own")
+            out = self.rescue(home)
+            self.assertEqual(out.returncode, 0, out.stderr)
+            branch = re.search(r"rescue/mini-9-\d{8}T\d{6}Z", out.stdout).group(0)
+            pushed = self.git("rev-parse", f"refs/heads/{branch}", cwd=origin)
+            self.assertEqual(self.git("show", f"{pushed}:f", cwd=origin), "mine")
+            self.assertEqual(self.git("show", f"{pushed}:new.txt", cwd=origin), "untracked")
+            self.assertEqual(self.git("rev-parse", f"{pushed}^", cwd=origin), before)
+            # the embedded checkout moved aside whole, not committed as a gitlink
+            aside = list((home / ".local/state/glaeda/mini-fleet/rescued").glob("*/repos/o/h/r"))
+            self.assertEqual([p.read_text() for p in aside], ["a checkout of its own"])
+            self.assertEqual(self.git("status", "--porcelain", cwd=cmux), "")
+            self.assertEqual(self.git("rev-parse", "HEAD", cwd=cmux), before)
+            self.assertEqual((cmux / "built/kit").read_text(), "ignored build output stays")
+            again = self.rescue(home)
+            self.assertEqual(again.returncode, 0, again.stderr)
+            self.assertIn("unchanged", again.stdout)
+
+    @unittest.skipUnless(shutil.which("git"), "needs git")
+    def test_a_failed_push_or_a_secret_changes_nothing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            origin, home = self.setup_repos(tmp)
+            cmux = home / "cmux"
+            (cmux / "f").write_text("mine")
+            self.git("remote", "set-url", "--push", "origin", os.fspath(Path(tmp) / "nowhere"), cwd=cmux)
+            out = self.rescue(home)
+            self.assertEqual(out.returncode, 3)
+            self.assertIn("Nothing was changed", out.stderr)
+            self.assertEqual((cmux / "f").read_text(), "mine")
+            self.git("remote", "set-url", "--push", "origin", f"file://{origin}", cwd=cmux)
+            (cmux / ".env.local").write_text("TOKEN=x")
+            out = self.rescue(home)
+            self.assertEqual(out.returncode, 3)
+            self.assertIn("named like secrets", out.stderr)
+            self.assertEqual(((cmux / "f").read_text(), (cmux / ".env.local").read_text()), ("mine", "TOKEN=x"))
+            self.assertEqual([b for b in self.git("branch", "--list", "rescue/*", cwd=origin).split() if b], [])
 
     def test_accept_local_renewal_moves_the_checkout_first_and_a_receipt_does_not(self) -> None:
         manifest = mf.load_manifest(EXAMPLE)

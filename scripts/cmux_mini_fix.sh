@@ -3,7 +3,8 @@
 # this file over SSH as the login user, after a WORKLOAD_PATH assignment and before one call such
 # as `cmux_clone manaflow-ai/cmux main '~/cmux' 1`. Each function looks before it acts, so a rerun
 # after a failure or an interruption resumes and a finished step says "unchanged". Nothing here
-# uses sudo, and nothing removes or overwrites a file this file did not create.
+# uses sudo, and nothing removes or overwrites a file this file did not create, except cmux_rescue, which
+# cleans the checkout only after its changes are on the remote.
 set -euo pipefail
 # share_recv reads a tar stream on stdin; everything else must not read from the SSH channel.
 [ "${KEEP_STDIN:-}" = 1 ] || exec </dev/null
@@ -161,6 +162,51 @@ cmux_to_ref() {  # REPO REF ROOT DEPTH
   git -C "$root" checkout -q -B "$2" FETCH_HEAD
   say "moved: $root to $2 (${want:0:12})"
   submodules "$3" "$4"
+}
+
+# Local changes in the checkout are saved, never discarded, and the tree is then cleaned for the bootstrap.
+# Untracked git checkouts inside it (a tool run with the checkout as its working directory leaves these; a
+# commit would only keep their gitlinks) move aside to ~/.local/state/glaeda/mini-fleet/rescued/STAMP. Everything
+# else is committed, from a scratch index so HEAD and the tree stay as they are, and pushed to origin as a new
+# branch rescue/HOST-STAMP (never forced; a name already taken is refused). Only once ls-remote shows that branch
+# at that commit is the tree reset to HEAD and its untracked files cleaned (ignored files, such as the GhosttyKit
+# build, stay). A refused or failed push changes nothing. Names that look like secrets are never pushed.
+cmux_rescue() {  # ROOT HOST
+  local root stamp branch dirty nested rel aside tree commit seen idx
+  root=$(home "$1")
+  [ -e "$root/.git" ] || refuse "$root is not a git checkout"
+  if [ -z "$(git -C "$root" status --porcelain)" ]; then say "unchanged: $root has no local changes"; return; fi
+  stamp=$(date -u +%Y%m%dT%H%M%SZ)
+  aside="$HOME/.local/state/glaeda/mini-fleet/rescued/$stamp"
+  while IFS= read -r rel; do
+    case "$rel" in */) ;; *) continue ;; esac
+    [ -e "$root/$rel.git" ] || continue
+    mkdir -p "$aside/$(dirname "$rel")"
+    mv "$root/${rel%/}" "$aside/${rel%/}"
+    say "moved aside: $rel (a git checkout of its own) to $aside/${rel%/}"
+  done < <(git -C "$root" ls-files -o --exclude-standard)
+  dirty=$(git -C "$root" status --porcelain)
+  if [ -z "$dirty" ]; then say "rescued: $root is clean"; return; fi
+  if nested=$(git -C "$root" ls-files -m -o --exclude-standard | grep -E '(^|/)(\.env[^/]*|id_[a-z0-9]+|[^/]*\.(pem|key|p12)|credentials[^/]*)$'); then
+    refuse "$root has changes named like secrets ($(printf '%s' "$nested" | head -3 | tr '\n' ' ')); move them, then run repair again. Nothing was changed"
+  fi
+  branch="rescue/$2-$stamp"
+  if [ -n "$(git -C "$root" ls-remote origin "refs/heads/$branch")" ]; then refuse "origin already has $branch. Nothing was changed"; fi
+  idx=$(mktemp)
+  trap 'rm -f "$idx"' RETURN
+  GIT_INDEX_FILE="$idx" git -C "$root" read-tree HEAD
+  GIT_INDEX_FILE="$idx" git -C "$root" add -A
+  tree=$(GIT_INDEX_FILE="$idx" git -C "$root" write-tree)
+  commit=$(GIT_AUTHOR_NAME=rescue GIT_AUTHOR_EMAIL=rescue@localhost \
+    GIT_COMMITTER_NAME=rescue GIT_COMMITTER_EMAIL=rescue@localhost \
+    git -C "$root" commit-tree "$tree" -p HEAD -m "rescue: local changes in $1 on $2 at $stamp")
+  git -C "$root" update-ref "refs/rescue/$stamp" "$commit"
+  git -C "$root" push origin "$commit:refs/heads/$branch" || refuse "pushing $branch to origin failed; the commit is kept as refs/rescue/$stamp. Nothing was changed"
+  seen=$(git -C "$root" ls-remote origin "refs/heads/$branch" | cut -f1)
+  [ "$seen" = "$commit" ] || refuse "origin shows $branch at '${seen:-nothing}', not ${commit:0:12}. Nothing was changed"
+  git -C "$root" reset -q --hard HEAD
+  git -C "$root" clean -q -fd
+  say "rescued: $root changes are on origin as $branch (${commit:0:12}); the tree is clean"
 }
 
 submodules() {  # ROOT DEPTH (0 means full history)

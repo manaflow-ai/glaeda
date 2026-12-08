@@ -2893,8 +2893,10 @@ def preflight_host(manifest: dict[str, Any], name: str, obs: dict[str, Any],
             put("cmux", "fail", bootstrap.SUBMODULE_FIX, f"cd {root} && git submodule update --init --recursive{depth}",
                 "self", {"kind": "submodules", "root": root, "depth": checkout["depth"]})
         elif pf.get("dirty"):
+            # Saved, never discarded: cmux_rescue pushes them to a rescue branch before it cleans the tree.
             put("cmux", "fail", f"{pf['dirty']} local changes; the bootstrap needs a clean checkout",
-                f"review git -C {root} status; commit, stash or remove them", "person")
+                f"push them to origin as rescue/{name}-STAMP, then clean {root}", "self",
+                {"kind": "cmux_rescue", "root": root})
         else:
             put("cmux", "ok", f"xcode pin {pf.get('cmux_pin') or '?'}")
         if pf.get("setup_artifacts"):
@@ -3200,8 +3202,8 @@ def render_preflight(results: list[dict[str, Any]]) -> str:
 
 # The order fix runs a host's repairs in, so each runs after what it builds on.
 # The checkout comes after brew: a git.source homebrew host clones and walks it with the git brew installs.
-FIX_ORDER = ("xcode_share", "xcode_clone", "python", "homebrew_fetch", "brew", "python_link", "cmux_clone", "submodules",
-             "rust_default", "rust_channel", "glaeda", "glaeda_sync", "metal", "ios_runtime", "setup",
+FIX_ORDER = ("xcode_share", "xcode_clone", "python", "homebrew_fetch", "brew", "python_link", "cmux_clone", "cmux_rescue",
+             "submodules", "rust_default", "rust_channel", "glaeda", "glaeda_sync", "metal", "ios_runtime", "setup",
              "candidate")
 # What each repair needs to pass first (checks, or repairs made earlier in the same run).
 # glaeda-mini-setup builds glaeda-worktree-reclaim with cargo, under the Python enroll will use.
@@ -3210,7 +3212,7 @@ FIX_NEEDS = {"metal": ("licence", "launch"), "ios_runtime": ("licence", "launch"
              # git runs through the /usr/bin shim, which needs a selected, licensed developer directory.
              "homebrew_fetch": ("select", "licence"),
              # git.source homebrew: the checkout is cloned and walked with Homebrew's git, never Xcode's.
-             "cmux_clone": ("git",), "submodules": ("git",)}
+             "cmux_clone": ("git",), "cmux_rescue": ("git",), "submodules": ("git",)}
 # Remote functions that only read; every other one takes the host's step lock.
 # share_send only reads, and stays lock-free so one source can feed several peers at once.
 READ_ONLY_FUNCTIONS = {"candidate_check", "share_have", "share_source", "share_send", "host_check", "host_drain"}
@@ -3224,7 +3226,7 @@ SUDO_ORDER = ("select", "licence", "first_launch", "power", "autoupdate", "homeb
 # Homebrew itself comes from a git fetch, never the brew.sh installer: that stalls on the Command Line Tools
 # softwareupdate the fleet does not need (the pinned Xcode is selected) and leaves an empty /opt/homebrew.
 HOMEBREW_REPO = "https://github.com/Homebrew/brew"
-FIX_TIMEOUTS = {"cmux_clone": 1800, "submodules": 1800, "brew": 5400, "rust_channel": 1800, "glaeda": 1800,
+FIX_TIMEOUTS = {"cmux_clone": 1800, "cmux_rescue": 900, "submodules": 1800, "brew": 5400, "rust_channel": 1800, "glaeda": 1800,
                 "metal": 3600, "ios_runtime": 3600 + 1800, "setup": 5400, "python": 1800, "candidate": 1800, "homebrew_fetch": 1800,
                 "glaeda_sync": 900, "cmux_to_ref": 1800}
 RUSTUP_PROXIES = ("cargo", "rustc", "rustdoc", "rustup")
@@ -3395,6 +3397,9 @@ def describe(action: dict[str, Any], manifest: dict[str, Any] | None = None, nam
         return f"shallow clone {action['repo']}@{action['ref']} into {action['root']} with submodules"
     if kind == "submodules":
         return f"initialize submodules in {action['root']}"
+    if kind == "cmux_rescue":
+        return (f"push the local changes in {action['root']} to origin as rescue/{name or 'HOST'}-STAMP, confirm it "
+                "there, then clean the tree")
     if kind == "brew":
         links = [what for formula, what in (("rustup", "the cargo, rustc, rustdoc and rustup proxies"), (BREW_PYTHON[0], "python3"))
                  if formula in action["formulas"]]
@@ -4079,6 +4084,7 @@ def run_repair(manifest: dict[str, Any], name: str, action: dict[str, Any], log:
     calls = {
         "cmux_clone": ("cmux_clone", lambda a: [a["repo"], a["ref"], a["root"], str(a["depth"])]),
         "submodules": ("submodules", lambda a: [a["root"], str(a["depth"])]),
+        "cmux_rescue": ("cmux_rescue", lambda a: [a["root"], name]),
         "rust_default": ("rust_default", lambda a: [a["toolchain"]]),
         "rust_channel": ("rust_channel", lambda a: [a["root"], a["channel"]]),
         "glaeda": ("glaeda", lambda a: [a["python"], *(["--headless"] if manifest["hosts"][name].get("gui") is False else [])]),
