@@ -63,14 +63,7 @@ OWNER_FORM = ("falls back to GitHub-hosted only in teamleaderleo/glaeda, a perso
 # a dispatch or a schedule), with why: the fork keeps them disabled (mirror.yml keeps only ci.yml and itself enabled
 # there), so that run can only happen here. The set only shrinks.
 BEYOND_PR: dict[str, str] = {
-    "bootstrap-compatibility.yml": "push to main: disabled in the fork; path-filtered contract test of the bootstrap "
-                                   "profile mapper",
-    "cultist-advisory.yml": "push to main: disabled in the fork; advisory, and its push run saves the pinned Cultist "
-                            "binary cache this repository's pull requests restore",
     "fleet-candidate.yml": "dispatch: disabled in the fork; an operator's on-demand candidate bundle build",
-    "github-resident-snapshot.yml": "push to main: disabled in the fork; path-filtered contract test of the resident "
-                                    "snapshot",
-    "linux-acceptance.yml": "dispatch: disabled in the fork; an operator's on-demand Linux acceptance run",
 }
 PERSONAL = ("runs only in teamleaderleo/glaeda, a personal-account repository: Blacksmith installs on organizations "
             "only and no owned runner serves it")
@@ -103,6 +96,11 @@ HOSTED_ALLOWED: dict[tuple[str, str], str] = {
 def _strip_comment(line: str) -> str:
     match = re.search(r"(^|\s)#", line)
     return line[: match.start()] if match else line
+
+
+# manaflow-ai/glaeda is a public repository, and a job that selects a self-hosted label there waits for a runner that
+# never takes it. Its Linux jobs name ubuntu-24.04 with the `# public-linux` marker instead.
+PUBLIC_LINUX_LINE = re.compile(r"^\s*(?:-\s+)?(?:runs-on|runner):\s*ubuntu-24\.04\s+#\s*public-linux\s*$")
 
 
 def _selector_problem(key: str, text: str) -> bool:
@@ -141,6 +139,8 @@ def hosted_jobs(path: Path) -> dict[str, list[str]]:
             selector = None
 
     for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
+        if PUBLIC_LINUX_LINE.match(line):
+            continue
         indent = len(line) - len(line.lstrip())
         if selector is not None:
             if not line.strip() or line.lstrip().startswith("#") or indent > selector[1]:

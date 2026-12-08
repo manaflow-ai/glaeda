@@ -26,7 +26,7 @@ concurrency:
 
 jobs:
   contract:
-    runs-on: ${{ github.repository_owner == 'manaflow-ai' && 'cmux-lane-host-linux' || 'ubuntu-24.04' }}
+    runs-on: ubuntu-24.04  # public-linux
     timeout-minutes: 5
     steps:
       - name: Check out repository
