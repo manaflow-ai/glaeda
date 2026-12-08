@@ -11959,6 +11959,23 @@ class LinuxLayoutTest(unittest.TestCase):
         self.assertEqual(gd.prune_mirror_archive(today="9999-12-31"), 3)
         self.assertEqual(sorted(p.name for p in archive.iterdir()), ["manifest.jsonl"])
 
+    def test_a_pressure_pass_under_its_floor_trims_unexpired_archives_oldest_first_until_it_is_met(self) -> None:
+        archive = self.home / "archive/glaeda-disk"
+        archive.mkdir(parents=True)
+        names = [f"2026120{d}T010101-1-{'ab' * 8}-repo{d}_.git.expires-2999-01-01.patch" for d in (1, 2, 3)]
+        lines = []
+        for n in names:
+            (archive / n).write_text(n)
+            lines.append(json.dumps({"name": n, "sha256": gd._sha256(archive / n), "expires": "2999-01-01"}))
+        (archive / "manifest.jsonl").write_text("".join(ln + "\n" for ln in lines))
+        self.assertEqual(gd.prune_mirror_archive(today="2026-12-08"), 0)  # unexpired and not short: all stay
+        count = [0]
+        def short_once() -> bool:
+            count[0] += 1
+            return count[0] <= 2  # short for the first two archives only
+        self.assertEqual(gd.prune_mirror_archive(today="2026-12-08", short=short_once), 2)
+        self.assertEqual(sorted(p.name for p in archive.glob("*.patch")), [names[2]])  # the newest stays
+
     def test_uncommitted_work_no_patch_can_hold_keeps_the_mirror(self) -> None:
         unit, clone, env = self.dirty_mirror()
         self.git(clone, "update-index", "--assume-unchanged", "tracked.txt", env=env)
