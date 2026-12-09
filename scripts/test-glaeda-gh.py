@@ -47857,6 +47857,44 @@ class LandForwardTest(Base):
         with self.assertRaisesRegex(gg.WatchError, "Could not resolve"):
             gg.land_forward(["reach", "h"], {"op": "batch"}, run=broken)
 
+    def test_a_silent_ssh_255_is_resent_once_on_its_own_connection(self):
+        """cosmic-gray, 2026-12-09: a land forward said "land executor: ssh: exit 255" and staged while a plain ssh to
+        the executor worked: the call rode a shared ControlMaster that ended mid-call, and a mux client then exits 255
+        with nothing on stderr. Before: the forward failed. After: it is sent once more with no master."""
+        calls: list[list[str]] = []
+        ssh = ["ssh", "-o", "BatchMode=yes", "dp1", ".local/bin/glaeda-gh", "land", "serve"]
+
+        def master_died_once(argv, deadline, input_text=None):
+            calls.append(argv)
+            if len(calls) == 1:
+                return subprocess.CompletedProcess(argv, 255, "", "")
+            return subprocess.CompletedProcess(argv, 0, '{"ok": true, "accepted": ["1"]}\n', "")
+        self.assertEqual(gg.land_forward(ssh, {"op": "batch"}, run=master_died_once)["accepted"], ["1"])
+        self.assertEqual(len(calls), 2)
+        self.assertNotIn("ControlPath=none", calls[0])
+        self.assertEqual(calls[1][1:5], ["-o", "ControlMaster=no", "-o", "ControlPath=none"])
+        self.assertEqual(calls[1][5:], ssh[1:])
+
+        calls.clear()
+
+        def always_silent(argv, deadline, input_text=None):
+            calls.append(argv)
+            return subprocess.CompletedProcess(argv, 255, "", "")
+        with self.assertRaisesRegex(gg.WatchError, "shared ssh master ended"):
+            gg.land_forward(ssh, {"op": "batch"}, run=always_silent)
+        self.assertEqual(len(calls), 2)
+
+        # a 255 that says why (auth, DNS) or another program's silent exit: no resend
+        for command, err in ((ssh, "Permission denied (publickey).\n"), (["reach", "h"], "")):
+            calls.clear()
+
+            def said(argv, deadline, input_text=None, err=err):
+                calls.append(argv)
+                return subprocess.CompletedProcess(argv, 255, "", err)
+            with self.assertRaises(gg.WatchError):
+                gg.land_forward(command, {"op": "batch"}, run=said)
+            self.assertEqual(len(calls), 1, command)
+
     def test_the_executor_name_skips_ssh_options(self):
         # 2026-11-22 17:16Z: a cutover's `ssh -o BatchMode=yes HOST ...` was named "-o" in every notice
         ssh = ["ssh", "-o", "BatchMode=yes", "new-exec", ".local/bin/glaeda-gh", "land", "serve"]

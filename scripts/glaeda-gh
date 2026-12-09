@@ -16910,24 +16910,54 @@ def land_redirected(command: list[str], host: Any) -> list[str] | None:
     return [*command[:i], host, *command[i + 1:]]
 
 
+# An ssh executor rides the host's shared ControlMaster (ControlMaster auto in the fleet ssh config). When that master
+# ends mid-call (ssh-master-health retires and later kills a master it reads slow or refused; a network change), the
+# mux client exits 255 and prints nothing: OpenSSH logs "Control master terminated unexpectedly" at debug2 only.
+# cosmic-gray, 2026-12-09: a land forward to datapacket-1 said "land executor: ssh: exit 255" and staged, while a plain
+# ssh from the same shell worked (it made a fresh master). Reproduced: a client riding a master killed mid-session
+# exits 255 with empty stderr. Such a call is sent once more on its own connection (no master to lose); the executor
+# applies a request id once, so a resend never lands twice.
+LAND_FORWARD_OWN_CONNECTION = ("-o", "ControlMaster=no", "-o", "ControlPath=none")
+
+
+def land_forward_silent_ssh_exit(command: list[str], result: subprocess.CompletedProcess) -> bool:
+    """Whether RESULT is an ssh executor's exit 255 with no answer and no word on stderr: its shared master ended."""
+    return (Path(command[0]).name == "ssh" and result.returncode == 255 and not (result.stdout or "").strip()
+            and not (result.stderr or "").strip())
+
+
 def land_forward_once(command: list[str], request: dict, deadline: float,
                       run: Callable[..., subprocess.CompletedProcess] | None) -> dict:
     exe = program_path(command[0])
-    argv = [exe, *command[1:]]
-    try:
-        result = run(argv, deadline, input_text=json.dumps(request) + "\n") if run else \
-            run_bounded(argv, deadline, input_text=json.dumps(request) + "\n", env=land_forward_env())
-    except subprocess.TimeoutExpired:
-        raise WatchError(f"land executor: no answer within {deadline:.0f}s") from None
-    except OSError as error:
-        raise WatchError(f"land executor: {type(error).__name__} running {command[0]}") from None
+    started = time.monotonic()
+
+    def send(argv: list[str], bound: float) -> subprocess.CompletedProcess:
+        try:
+            return run(argv, bound, input_text=json.dumps(request) + "\n") if run else \
+                run_bounded(argv, bound, input_text=json.dumps(request) + "\n", env=land_forward_env())
+        except subprocess.TimeoutExpired:
+            raise WatchError(f"land executor: no answer within {deadline:.0f}s") from None
+        except OSError as error:
+            raise WatchError(f"land executor: {type(error).__name__} running {command[0]}") from None
+
+    result = send([exe, *command[1:]], deadline)
+    silent = land_forward_silent_ssh_exit(command, result)
+    if silent:
+        left = deadline - (time.monotonic() - started)
+        if left >= 5.0:
+            log({"event": "land-forward-own-connection", "executor": land_forward_name(command),
+                 "op": request.get("op")})
+            result = send([exe, *LAND_FORWARD_OWN_CONNECTION, *command[1:]], left)
+            silent = land_forward_silent_ssh_exit(command, result)
     lines = (result.stdout or "").strip().splitlines()
     try:
         answer = json.loads(lines[-1]) if lines else None
     except ValueError:
         answer = None
     if not isinstance(answer, dict):
-        tail = (result.stderr or "").strip().splitlines()[-1:] or [f"exit {result.returncode}"]
+        tail = (result.stderr or "").strip().splitlines()[-1:] or [
+            "exit 255 with no message (its shared ssh master ended mid-call; resent on its own connection, same)"
+            if silent else f"exit {result.returncode}"]
         raise WatchError(f"land executor: {command[0]}: {tail[0]}"[:UPSTREAM_ERROR_MAX])
     if not answer.get("ok") and answer.get("code") == "not_executor":
         to = answer.get("executor") if isinstance(answer.get("executor"), str) else ""
