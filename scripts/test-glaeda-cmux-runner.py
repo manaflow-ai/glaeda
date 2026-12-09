@@ -3820,6 +3820,41 @@ class HookTest(unittest.TestCase):
         finally:
             self.finish("s0")
 
+    def test_the_nightly_signer_never_packs_so_no_sibling_signs_beside_it(self) -> None:
+        """NIGHTLY_SIGNER_WHOLE: nightly-next-one with a measured row of its own and no prebuild reserve packed
+        (2026-12-09), and a sibling signing job joined it and deleted the keychain it signed with. It now takes the
+        whole mini, and a measured sibling waits for it instead of joining."""
+        self.fleet()
+        capacity = self.dir / "capacity"
+        capacity.mkdir(parents=True, exist_ok=True)
+        row = {"n": 90, "cores_p50": 0.3, "cores_p90": 0.57, "mem_peak_mib_p90": 586, "mem_peak_mib_max": 700,
+               "wall_s_p50": 300, "wall_s_p90": 1000}
+        doc = {"schema": hook.JOB_NEEDS_SCHEMA, "generated_at": datetime.datetime.now(datetime.timezone.utc)
+               .strftime("%Y-%m-%dT%H:%M:%SZ"), "window": {"from": "2026-11-08", "to": "2026-11-21"},
+               "min_samples": 20, "jobs": {"nightly.yml/nightly-next-one": {**row, "cores_p90": 3.97},
+                                           "nightly.yml/publish-nightly": row},
+               "classes": {}}
+        needs = self.dir / "needs.json"
+        needs.write_text(json.dumps(doc))
+        base = {hook.HOST_CORES_ENV: "14", hook.HOST_MEM_ENV: str(48 * 1024), hook.JOB_NEEDS_ENV: os.fspath(needs),
+                "GLAEDA_PREBUILD_UNITS": "0",
+                "GITHUB_WORKFLOW_REF": "manaflow-ai/cmux/.github/workflows/nightly.yml@refs/heads/nightly-next"}
+        with mock.patch.dict(os.environ, base):
+            self.assertIsNone(hook.packed_signing_need("nightly-next-one", "manaflow-ai/cmux", workflow="nightly.yml"),
+                              "the nightly's signer keeps the whole mini even with a row of its own")
+            self.assertIsNotNone(hook.packed_signing_need("publish-nightly", "manaflow-ai/cmux",
+                                                          workflow="nightly.yml"), "other measured signers pack")
+        nightly = self.job("nightly-next-one", "n0", 14, None, "--gui-wait", "0", env=base)
+        try:
+            self.assertEqual(nightly.returncode, 0, nightly.stdout + nightly.stderr)
+            self.assertIn("holding 14/14 units+", nightly.stdout)
+            self.assertNotIn("units+signer for nightly-next-one", nightly.stdout)
+            sibling = self.job("publish-nightly", "n1", 14, None, "--gui-wait", "0", env=base)
+            self.assertEqual(sibling.returncode, 1, sibling.stdout + sibling.stderr)
+            self.assertIn("waits for this mini to drain (SIGNING_PACK)", sibling.stdout)
+        finally:
+            self.finish("n0")
+
     def test_nightly_promotion_holds_the_whole_mini_before_credentials(self) -> None:
         """The Release App job needs the same exclusive admission as certificate signing."""
         job = "promote-nightly-next"

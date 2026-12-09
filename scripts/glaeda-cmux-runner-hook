@@ -1121,6 +1121,12 @@ EXCLUSIVE_CLASS = "exclusive"
 # trusted signing listener and the nightly slot keep listening, so sibling signing jobs share the mini instead of
 # each draining one. An explicit class (a promotion lease), the reserved nightly-next-one (PREBUILD_RESERVE) and a
 # job with no measured row keep the whole mini. GLAEDA_SIGNING_PACK=0 turns it off (every signing job whole again).
+# NIGHTLY_SIGNER_WHOLE: a RESERVED_JOBS job (nightly-next-one) never packs, with or without a prebuild reserve. It
+# was meant to keep the whole mini, but only the reserve path kept it whole: on a mini with no reserve configured it
+# has a measured row of its own, so it packed ("holding 5/15 units+signer for nightly-next-one", 2026-12-09) and a
+# sibling signing job (sign-live-code-variant) joined it on the same user's keychains; that job's claim step deleted
+# the keychain the nightly was signing with and the nightly failed at codesign. It takes the exclusive class whole,
+# so a sibling's first-signer drain check sees its tokens held and waits, then is refused (its Blacksmith twin signs).
 SIGNER_TOKEN = "signer"
 SIGNING_PACK_ENV = "GLAEDA_SIGNING_PACK"
 SIGNER_PACK_HOLDS = "packed signing jobs hold this mini; only signing jobs join them (SIGNING_PACK)"
@@ -1493,6 +1499,8 @@ def packed_signing_need(job: str, repo: str | None, home_repo: str = DEFAULT_HOM
     if os.environ.get(SIGNING_PACK_ENV, "1").strip() == "0":
         return None
     if (workflow, job) not in SIGNING_JOBS or is_guest(repo, home_repo):
+        return None
+    if (workflow, job) in RESERVED_JOBS:  # NIGHTLY_SIGNER_WHOLE: the nightly's own signer holds the mini alone
         return None
     need = job_need("light", job, repo, home_repo, workflow, needs)
     return need if need.source == "job" and need.own_mib else None
