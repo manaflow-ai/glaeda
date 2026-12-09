@@ -16810,6 +16810,91 @@ def land_fallback_executors(config: dict | None = None) -> list[list[str]]:
             and land_forward_name(p) != skip]
 
 
+# Land broker route: a forwarding host whose executor and every land.json fallback fail hands its requests to the land
+# queue behind the lane-gh broker (`lane-gh call land_handoff REPO`, the hand-off a lane VM's queue and a host with no
+# GitHub path already make), so no host's lands hang on one route that only it uses. A forwarding Mac, 2026-12-07 to
+# 12-09: its land.json still named a retired executor through `reach`, and the host is no reach origin, so every
+# forward failed for 17 h and 118 requests sat unsent for up to 36 h while its own lane-gh reached the live land queue
+# in a second. Same threshold as a fallback (LAND_FORWARD_FAILOVER_FAILS failures in a row); at most
+# LAND_FORWARD_BROKER_MAX requests per pass (one bounded call each); the executor is tried again each time its own
+# backoff ends. The broker takes a PR at its current head: a request pinned to an older head is left here (said in
+# forward.json), and an override does not travel (the broker queue judges it plainly). GLAEDA_GH_LAND_FORWARD_BROKER=0
+# turns the route off. Detector: test-glaeda-gh.py
+# test_an_unreachable_executor_with_no_fallback_hands_its_lands_to_the_broker_queue, and NOW's forward_red.
+LAND_FORWARD_BROKER_ENV = "GLAEDA_GH_LAND_FORWARD_BROKER"
+LAND_FORWARD_BROKER_MAX = 10
+LAND_FORWARD_BROKER_ROUTE = ["lane-gh", "call", "land_handoff"]
+# A forward failing this long (forward.json "since") makes `restart` call the daemon unhealthy, as NOW's forward_red does
+LAND_FORWARD_UNHEALTHY_S = 900.0
+
+
+def land_forward_broker(batch: list[dict], lane_gh: Path | None = None,
+                        run: Callable[..., subprocess.CompletedProcess] | None = None,
+                        head: Callable[[Path, str, int], str] | None = None) -> tuple[str, set[str], str]:
+    """BATCH's land requests handed to the lane-gh broker's land queue, one `lane-gh call land_handoff` each (at most
+    LAND_FORWARD_BROKER_MAX): (the host that took them, the ids it took, why the rest were not). Never raises."""
+    if str(os.environ.get(LAND_FORWARD_BROKER_ENV, "1")).strip().lower() in ("0", "off", "false", "no"):
+        return "", set(), f"the broker route is off ({LAND_FORWARD_BROKER_ENV}=0)"
+    lane_gh = lane_gh or Path(LANE_GH_CMD)
+    if not (lane_gh.exists() and os.access(lane_gh, os.X_OK)):
+        return "", set(), f"no lane-gh at {lane_gh} for the broker route"
+    run = run or subprocess.run
+    head = head or land_no_path_head
+    env = {**os.environ, LANE_GH_DEADLINE_ENV: f"{max(1.0, LAND_HANDOFF_DEADLINE - LANE_GH_ANSWER_MARGIN):g}"}
+    host, taken, why = "", set(), ""
+    for req in [r for r in batch if isinstance(r, dict) and r.get("op") == "land"][:LAND_FORWARD_BROKER_MAX]:
+        rid = str(req.get("id") or "")
+        try:
+            _, repo, number = land_key(str(req.get("target") or ""))
+        except WatchError:
+            continue
+        pin = str(req.get("sha") or "").lower()
+        sha = pin if SHA40.fullmatch(pin) else head(lane_gh, repo, int(number))
+        if not sha or (pin and not sha.startswith(pin)):
+            why = f"{repo}#{number}: its pin {pin[:12] or '(none)'} is not the PR's head {sha[:12] or '(unread)'}"
+            continue
+        args: dict[str, Any] = {"number": int(number), "sha": sha}
+        requester = str(req.get("requester") or "")
+        if requester.startswith(f"{policy_host()}/"):
+            args["requester"] = requester  # the broker takes only a session on this host
+        for k in ("ciFix", "nominated"):
+            if req.get(k):
+                args[k] = req[k]
+        try:
+            got = run([os.fspath(lane_gh), "call", LAND_HANDOFF_TOOL, repo, json.dumps(args, sort_keys=True)],
+                      capture_output=True, text=True, timeout=LAND_HANDOFF_DEADLINE, env=env,
+                      stdin=subprocess.DEVNULL, check=False)
+        except (OSError, subprocess.TimeoutExpired) as error:
+            why = f"lane-gh call {LAND_HANDOFF_TOOL}: {type(error).__name__}"
+            break  # the broker itself is not answering: the rest wait for the next pass
+        envelope: Any = None
+        with contextlib.suppress(ValueError):
+            envelope = json.loads(got.stdout or "")
+        doc = envelope.get("data") if isinstance(envelope, dict) else None
+        if got.returncode == 0 and isinstance(envelope, dict) and envelope.get("ok") is True \
+                and not envelope.get("error") and isinstance(doc, dict) and doc.get("ok") is not False:
+            taken.add(rid)
+            host = host or str(doc.get("host") or "")
+        else:
+            inner = (doc.get("error") or doc.get("reason")) if isinstance(doc, dict) else ""
+            said = (f"{envelope.get('error') or ''} {inner or ''}".strip() if isinstance(envelope, dict) else "") \
+                or land_tail(f"{got.stderr or ''} {got.stdout or ''}", 200) or f"exit {got.returncode}"
+            why = land_trim(f"{repo}#{number}: {said}", 300)
+    return host or "the broker host", taken, why
+
+
+def land_forward_stuck(now: float) -> str:
+    """Why this host's land forward is unhealthy (failing past LAND_FORWARD_UNHEALTHY_S, from forward.json), or ""."""
+    doc = read_json(land_dir() / LAND_FORWARD_FILE)
+    if not isinstance(doc, dict) or doc.get("state") != "failing":
+        return ""
+    since = doc.get("since", doc.get("at"))
+    if not isinstance(since, (int, float)) or isinstance(since, bool) or now - float(since) <= LAND_FORWARD_UNHEALTHY_S:
+        return ""
+    return (f"its land forward to {doc.get('executor') or 'its executor'} has failed for {int((now - since) // 60)} min "
+            f"({doc.get('pending') or '?'} request(s) unsent; {land_trim(doc.get('error'), 160)})")
+
+
 def land_room(pool: Any, now: float) -> int:
     """How many more lands this host's queue takes from a peer now, from its last land-pool line POOL: its idle
     workers less the rows already due here (the host's load is no part of it: LAND_LOAD_LINE is gone); 0 when the line
@@ -21165,6 +21250,7 @@ class LandQueue:
                  refresh_many: Callable[[list[str]], dict[str, str | None]] | None = None,
                  behind: Callable[[Path, int, float, float], str | None] = land_checkout_behind,
                  forward: Callable[[list[str], dict, float], dict] = land_forward,
+                 forward_broker: Callable[[list[dict]], tuple[str, set[str], str]] | None = None,
                  broker_client: Callable[[], bool] = land_broker_client,
                  held: Callable[[], bool] | None = None,
                  own_pool: Callable[[], bool] = land_own_token_pool,
@@ -21208,6 +21294,9 @@ class LandQueue:
         self.run = run or (lambda argv, timeout, env: self._run_real(argv, timeout, env))
         self.handover = run is None  # judgments outlive a re-exec (LAND_JUDGING_DIR); a test's run stays in process
         self.forward = forward
+        # LAND_FORWARD_BROKER_ENV's comment: the last route; a test's own forward brings its own (or none)
+        self.forward_broker = forward_broker if forward_broker is not None else \
+            (land_forward_broker if forward is land_forward else None)
         self.sending: set[str] = set()  # keys whose handoff is in flight to the executor (forward_tick)
         self.forward_thread: threading.Thread | None = None
         self.unlabel_thread: threading.Thread | None = None  # LAND_UNLABEL's sends, one batch at a time
@@ -22129,8 +22218,8 @@ class LandQueue:
         error: BaseException | None = None
         why = ""
         # the executor first, unless it has failed LAND_FORWARD_FAILOVER_FAILS in a row and its backoff still runs
-        skip_primary = bool(fallbacks) and self.forward_fails >= LAND_FORWARD_FAILOVER_FAILS \
-            and self.now < self.primary_after
+        skip_primary = (bool(fallbacks) or self.forward_broker is not None) \
+            and self.forward_fails >= LAND_FORWARD_FAILOVER_FAILS and self.now < self.primary_after
         if not skip_primary:
             try:
                 name, answer = self.forward_once(command, batch)
@@ -22161,6 +22250,22 @@ class LandQueue:
                                 f"{primary} failed {self.forward_fails} forwards in a row ({why or 'in its backoff'}); "
                                 f"its lands go to {name} (land.json fallback) until {primary} takes one again",
                                 {"executor": primary, "to": name, "error": why})
+        if took is None and self.forward_broker is not None and self.forward_fails >= LAND_FORWARD_FAILOVER_FAILS:
+            # LAND_FORWARD_BROKER_ENV's comment: the route every host has, after every land.json route failed
+            host, ids, broker_why = self.forward_broker(batch)
+            if ids:
+                took, name, answer = LAND_FORWARD_BROKER_ROUTE, host, {"accepted": sorted(ids)}
+                if self.failed_over != name:
+                    self.failed_over = name
+                    log({"event": "land-forward-failover", "executor": primary, "to": name, "via": "lane-gh broker",
+                         "fails": self.forward_fails, "error": why, "pending": len(batch), "taken": len(ids)})
+                    with contextlib.suppress(Exception):
+                        self.notice("land-forward-failover", "warn", f"cmux-gh land on {policy_host()}: its executor "
+                                    f"{primary} failed {self.forward_fails} forwards in a row ({why or 'in its backoff'}); "
+                                    f"its lands go to {name} through the lane-gh broker until {primary} takes one again",
+                                    {"executor": primary, "to": name, "error": why})
+            elif broker_why:
+                why = f"{why or 'executor in backoff'}; broker route: {broker_why}"
         if took is not None:
             accepted = {str(a) for a in answer.get("accepted") or []}
             refused = {str(r.get("id")): str(r.get("why") or "refused") for r in answer.get("refused") or []
@@ -22171,8 +22276,11 @@ class LandQueue:
                 self.sending = set()
                 wait = min(LAND_FORWARD_RETRY_MAX, LAND_FORWARD_RETRY * 2 ** (max(1, self.forward_fails) - 1))
                 self.forward_after = self.now + wait
+                last = read_json(land_dir() / LAND_FORWARD_FILE)
+                since = last.get("since", last.get("at")) if isinstance(last, dict) and last.get("state") == "failing" \
+                    else self.now  # the start of this failing run, for land_forward_stuck
                 write_json(land_dir() / LAND_FORWARD_FILE, {"executor": primary, "state": "failing", "error": why,
-                                                            "at": self.now, "pending": len(batch),
+                                                            "at": self.now, "since": since, "pending": len(batch),
                                                             "retryAt": self.forward_after})
             if isinstance(error, LandNotExecutor) and not self.forward_misrouted:
                 # never heals by retrying: land.json names a host that executes nothing (LAND_REDIRECT_HOPS)
@@ -45799,7 +45907,13 @@ def cmd_restart(force: bool = False) -> int:
                   "A restart would not read any sooner; a wait reads its own target once (direct_read). "
                   f"Not restarted until the data is {STALE_HELD_MAX}s old; --force to restart anyway.")
             return EXIT_OK
-        if running and lag is None and starved is None and not force:
+        # A dead land forward is not health either (LAND_FORWARD_UNHEALTHY_S): a restart clears its backoff, so the
+        # next pass tries the executor, every fallback and the broker route at once
+        stuck = land_forward_stuck(time.time()) if running and lag is None and starved is None else ""
+        if stuck:
+            print(f"cmux-gh: the daemon's heartbeat is fresh, but {stuck}: unhealthy, so restarting it. Read "
+                  "`cmux-gh land status` for the route each request takes.")
+        if running and lag is None and starved is None and not stuck and not force:
             status = read_json(BASE / "daemon.json")
             last = ((status.get("stale") if isinstance(status, dict) else None) or {}).get("last")
             cleared = ""
