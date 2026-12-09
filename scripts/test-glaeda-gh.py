@@ -47496,6 +47496,72 @@ class LandForwardTest(Base):
                             config=self.w.config, reads_upstream=lambda: False, refresh=self.refresh,
                             behind=lambda *a: None, forward=forward)
 
+    def test_an_unreachable_executor_with_no_fallback_hands_its_lands_to_the_broker_queue(self):
+        # a forwarding Mac, 2026-12-09: its executor unreachable for 17 h, while its own lane-gh reached the live queue
+        handed: list[list[str]] = []
+
+        def broker(batch):
+            handed.append([r["target"] for r in batch])
+            return "live-exec", {r["id"] for r in batch}, ""
+        self.q = self.failover_queue()
+        del self.w.config["fallback"]
+        self.q.forward_broker = broker
+        self.exec_down = True
+        self.land("o/r#1", requester="cosmic/coord")
+        self.tick()  # first failure: backoff, the broker is not asked yet
+        self.assertEqual(handed, [])
+        self.tick(gg.LAND_FORWARD_RETRY + 1)  # second failure in a row: the broker queue takes it in the same pass
+        self.assertEqual(handed, [["o/r#1"]])
+        self.assertEqual(list(gg.LandQueue.requests_dir().glob("*.json")), [])
+        doc = gg.read_json(gg.land_dir() / gg.LAND_FORWARD_FILE)
+        self.assertEqual((doc["state"], doc["executor"], doc["failoverFrom"]), ("ok", "live-exec", "big-exec"))
+        self.assertIn("land-forward-failover", [n[0] for n in self.w.notices])
+
+    def test_a_broker_that_takes_nothing_keeps_every_request_and_says_why(self):
+        self.q = self.failover_queue()
+        del self.w.config["fallback"]
+        self.q.forward_broker = lambda batch: ("", set(), "o/r#1: refused")
+        self.exec_down = True
+        self.land("o/r#1", requester="cosmic/coord")
+        self.tick()
+        self.tick(gg.LAND_FORWARD_RETRY + 1)
+        self.assertEqual(len(list(gg.LandQueue.requests_dir().glob("*.json"))), 1)
+        doc = gg.read_json(gg.land_dir() / gg.LAND_FORWARD_FILE)
+        self.assertEqual(doc["state"], "failing")
+        self.assertIn("broker route: o/r#1: refused", doc["error"])
+
+    def test_a_forward_failing_past_its_bound_is_unhealthy_for_restart(self):
+        self.q = self.forwarding()
+        self.exec_down = True
+        self.land("o/r#1", requester="cosmic/coord")
+        self.tick()
+        first = gg.read_json(gg.land_dir() / gg.LAND_FORWARD_FILE)["since"]
+        self.tick(gg.LAND_FORWARD_RETRY + 1)
+        self.assertEqual(gg.read_json(gg.land_dir() / gg.LAND_FORWARD_FILE)["since"], first)  # the run's start kept
+        self.assertEqual(gg.land_forward_stuck(first + 60), "")
+        self.assertIn("has failed for", gg.land_forward_stuck(first + gg.LAND_FORWARD_UNHEALTHY_S + 60))
+
+    def test_land_forward_broker_hands_each_land_at_its_head(self):
+        calls: list[dict] = []
+
+        def run(argv, **kw):
+            calls.append(json.loads(argv[-1]))
+            return subprocess.CompletedProcess(argv, 0, json.dumps(
+                {"ok": True, "status": 200, "data": {"ok": True, "host": "live-exec"}}), "")
+        batch = [{"op": "land", "target": "o/r#1", "sha": "a" * 40, "id": "x1", "requester": "h/lane"},
+                 {"op": "land", "target": "o/r#2", "sha": "b" * 12, "id": "x2"},  # pinned to an older head: kept
+                 {"op": gg.LAND_WITHDRAW, "target": "o/r#3", "id": "x3"},  # not a land: kept
+                 {"op": "land", "target": "o/r#4", "id": "x4", "requester": "other/lane"}]
+        with mock.patch.object(gg, "policy_host", return_value="h"), \
+                mock.patch.dict(os.environ, {gg.LAND_FORWARD_BROKER_ENV: "1"}):
+            host, ids, why = gg.land_forward_broker(batch, Path(sys.executable), run=run,
+                                                    head=lambda lane_gh, repo, number: "c" * 40)
+        self.assertEqual((host, ids), ("live-exec", {"x1", "x4"}))
+        self.assertEqual(calls, [{"number": 1, "sha": "a" * 40, "requester": "h/lane"}, {"number": 4, "sha": "c" * 40}])
+        self.assertIn("o/r#2", why)
+        with mock.patch.dict(os.environ, {gg.LAND_FORWARD_BROKER_ENV: "0"}):
+            self.assertEqual(gg.land_forward_broker(batch, Path(sys.executable), run=run)[1], set())
+
     def test_land_fallback_executors_reads_the_config_and_drops_the_executor_itself(self):
         cfg = {"executor": list(self.EXEC), "fallback": [list(self.EXEC), list(self.PAIR), "bad", []]}
         self.assertEqual(gg.land_fallback_executors(cfg), [self.PAIR])
