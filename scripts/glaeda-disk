@@ -2233,9 +2233,18 @@ def family_item_window(fam: Family, path: Path, idle_hours: float, archived: fro
     return idle_window(fam, idle_hours)
 
 
+# The NIGHTLY Release build fills its SwiftPM cache from this checksum-keyed store of binary-target zips (about 2 GB;
+# cmux scripts/ci/swiftpm_prefetch_binary_artifacts.py). Reclaimed at one hour idle, every nightly on the Mac fetched
+# the zips again from GitHub before its compile started (2026-12-09: minutes per build).
+SWIFTPM_ARTIFACT_STORE = "cmux-swiftpm-artifact-store"
+
+
 def cua_source_clone(fam: Family, path: Path) -> bool:
-    """The cmux-cua source clone (~/Library/Caches/cmux/cmux-cua/src-<sha>), not its build tree (build-src-*)."""
-    return fam.id == "cua-cache" and path.name.startswith("src-")
+    """A nightly warm input it fetches again from GitHub when gone: the cmux-cua source clone
+    (~/Library/Caches/cmux/cmux-cua/src-<sha>), not its build tree (build-src-*), and the SwiftPM artifact store
+    (~/Library/Caches/cmux-swiftpm-artifact-store)."""
+    return ((fam.id == "cua-cache" and path.name.startswith("src-"))
+            or (fam.id == "library-caches" and path.name == SWIFTPM_ARTIFACT_STORE))
 
 
 def floor_hold_family(fam: Family, path: Path) -> bool:

@@ -7462,6 +7462,16 @@ class GlaedaDiskTest(unittest.TestCase):
         self.assertEqual(gd.item_window(fam, src, gd.DEFAULT_AGE_HOURS, frozenset()), 12.0)
         self.assertEqual(gd.item_window(fam, build, gd.DEFAULT_AGE_HOURS, frozenset()), 1.0)
 
+    def test_the_swiftpm_artifact_store_keeps_the_nightly_window(self) -> None:
+        """The NIGHTLY Release build fills its SwiftPM cache from ~/Library/Caches/cmux-swiftpm-artifact-store; reclaimed at one hour,
+        each nightly downloaded its 2 GB of zips again (2026-12-09). It keeps 12 h; other caches keep 1 h."""
+        fam = gd.Family("library-caches", Path("/x/Library/Caches"), True, "rebuilds", min_idle_hours=gd.DEFAULT_AGE_HOURS)
+        store, other = Path("/x/Library/Caches/cmux-swiftpm-artifact-store"), Path("/x/Library/Caches/some-app")
+        self.assertTrue(gd.cua_source_clone(fam, store))
+        self.assertFalse(gd.cua_source_clone(fam, other))
+        self.assertEqual(gd.item_window(fam, store, gd.DEFAULT_AGE_HOURS, frozenset()), 12.0)
+        self.assertEqual(gd.item_window(fam, other, gd.DEFAULT_AGE_HOURS, frozenset()), 1.0)
+
     def test_registry_images_go_at_any_age_under_pressure_only(self) -> None:
         fam = gd.Family(gd.TART_IMAGES, Path("/x/OCIs"), True, "pull again", min_idle_hours=gd.TART_IDLE_HOURS)
         image = Path("/x/OCIs/ghcr.io/cirruslabs/macos-tahoe-base")
