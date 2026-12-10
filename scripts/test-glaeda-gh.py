@@ -25337,6 +25337,18 @@ class LandSnapshotTest(Base):
             self.assertIsNotNone(gg.read_rollup(f"pr:o/r#{n}"), n)
 
 
+class StaleRedTest(unittest.TestCase):
+    def test_stale_red_goes_red_past_300_seconds(self) -> None:
+        daemon = gg.Daemon.__new__(gg.Daemon)
+        daemon.stale_waited = {"pr": 299.0, "run": 10.0}
+        self.assertFalse(daemon.stale_red()["red"])
+        daemon.stale_waited = {"pr": 301.0, "run": 10.0}
+        red = daemon.stale_red()
+        self.assertEqual((red["red"], red["kind"], red["age"], red["after"]), (True, "pr", 301, 300))
+        daemon.stale_waited = {}
+        self.assertFalse(daemon.stale_red()["red"])
+
+
 class PrProbeTest(Base):
     """2026-11-11: the shared GraphQL quota ran out four times in a day and every session's PR data went stale with it.
     PR reads were 1,550 of the two daemons' ~2,000 points an hour, each one the full PR (about 1.4 points a PR) again
@@ -25374,6 +25386,32 @@ class PrProbeTest(Base):
         self.assertEqual(after["via"], "graphql-probe")
         self.assertEqual(after["data"]["checks"], before["data"]["checks"])
         self.assertEqual(after["fullAt"], NOW)
+
+    def test_the_probe_does_not_ask_mergeStateStatus_and_still_confirms(self) -> None:
+        """mergeStateStatus costs GitHub 2-6 s a cmux PR (ten PRs asking it alone: 24 s and a 502): the probe
+        leaves it out and takes it from the last full read."""
+        self.assertNotIn("mergeStateStatus", gg.PR_PROBE_FIELDS)
+        self.daemon.tick(NOW)
+        asked = []
+
+        def transport(method, url, headers, body):
+            status, head, answer = self.gh(method, url, headers, body)
+            if url.endswith("/graphql") and b"checkSuites(first: 1) { totalCount }" in body:
+                asked.append(body)
+                doc = json.loads(answer)
+                for alias in (doc.get("data") or {}).values():
+                    ((alias or {}).get("pullRequest") or {}).pop("mergeStateStatus", None)
+                answer = json.dumps(doc).encode()
+            return status, head, answer
+
+        self.daemon.transport = transport
+        later = NOW + gg.CYCLE
+        status = self.daemon.tick(later)
+        self.assertEqual(status["errors"], [])
+        self.assertTrue(asked, "the cycle probed")
+        self.assertTrue(all(b"mergeStateStatus" not in body for body in asked))
+        after = gg.read_cache("pr:o/r#3")
+        self.assertEqual((after["via"], after["dataAt"], after["fullAt"]), ("graphql-probe", later, NOW))
 
     def test_a_changed_pr_is_read_in_full_and_only_it(self) -> None:
         self.daemon.tick(NOW)

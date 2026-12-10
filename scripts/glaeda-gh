@@ -926,6 +926,7 @@ IDLE_BACKOFF_MAX = 600  # ... but no less often than this (it expires at IDLE_EX
 # is this old, and a wait hands itself back from the daemon and reads GitHub once itself (direct_read). The heartbeat
 # alone vouched for data that was 50 minutes old on huge-blue (2026-11-11), and `restart` refused.
 STALE_DATA_AFTER = 600
+STALE_RED_AFTER = 300  # daemon.json staleRed goes red past this (the alarm is at 600 s)
 UNREAD_LEAD_AFTER = 60.0  # a PR or run never read, watched this long, gets the first-read floor (rest_order)
 # On an upstream host that reads one target itself through the broker (direct_command), a wait's data this old means
 # the broker host is behind: the wait reads its target itself (wait_starved). The broker host reads a waited key
@@ -1640,7 +1641,11 @@ PR_FIELDS = PR_FIELDS.replace("PR_COUNTS", PR_COUNTS)
 # `updatedAt` rides along without being part of the fingerprint: a comment, a label or a body edit moves it and nothing
 # a verdict reads, so a probe that matched would otherwise keep the full read's updatedAt for up to PR_FULL_EVERY, and
 # the broker's vouched `pr view` answers (gh_cache_vouch) go by it. A scalar, so it costs the probe nothing.
-PR_PROBE_FIELDS = (f"number state isDraft merged mergeable mergeStateStatus headRefOid reviewDecision updatedAt "
+# mergeStateStatus is left out of the probe (2026-12-10: ten large-repository PRs asked `mergeStateStatus` alone took
+# 24 s and answered 502, one PR 2-6 s; every other probe field together, 1.5-3.6 s; GitHub computes it per PR). The probe fills
+# it in from the PR's last full read, so the fingerprint compares the other fields; a base push that makes a PR BEHIND shows
+# at its next full read (PR_FULL_EVERY).
+PR_PROBE_FIELDS = (f"number state isDraft merged mergeable headRefOid reviewDecision updatedAt "
                    f"commits(last: 1) "
                    f"{{ nodes {{ commit {{ checkSuites(first: 1) {{ totalCount }} statusCheckRollup {{ state "
                    f"contexts(first: 1) {{ totalCount {PR_COUNTS} }} }} }} }} }}")
@@ -7868,6 +7873,16 @@ class Daemon:
             verdict = stall if stall is not None else verdict
         return verdict
 
+    def stale_red(self) -> dict[str, Any]:
+        """daemon.json "staleRed": the detector for waited data older than STALE_RED_AFTER (300 s, half the alarm's
+        bound): {"red", "after", "kind", "age"}. Only said, never acted on: the alarm and its restart valve keep
+        STALE_DATA_AFTER."""
+        ages = {k: v for k, v in (getattr(self, "stale_waited", None) or {}).items() if isinstance(v, (int, float))}
+        kind = max(ages, key=ages.get, default=None)
+        age = ages.get(kind) if kind else None
+        return {"red": bool(age is not None and age > STALE_RED_AFTER), "after": STALE_RED_AFTER, "kind": kind,
+                "age": None if age is None else round(age)}
+
     def stale_record(self) -> dict[str, Any]:
         """daemon.json "stale": this tick's stale_verdict as {"state": fresh | held | stale, "kind", "age", "key",
         "restart" (whether a restart can help: what the alarm advises and `restart` does), "reason", "at"}, and the
@@ -11649,6 +11664,7 @@ class Daemon:
                   "graphqlDown": {"until": round(self.gql_down_until, 3), "strikes": self.gql_down_strikes}
                   if self.gql_down() else None,
                   "staleWaited": dict(self.stale_waited), "feedUnstarved": self.feed_unstarved,
+                  "staleRed": self.stale_red(),
                   # due heads the controller's rollup answered in the last 600 s, no GitHub read (head_rollup_served)
                   "headGated": len([t for t in self.head_gated if self.now - t < 600]),
                   "staleAfter": STALE_DATA_AFTER, "stale": self.stale_record(),
@@ -13704,6 +13720,8 @@ class Daemon:
         changed = []
         for i, e in enumerate(entries):
             node = (data.get(f"p{i}") or {}).get("pullRequest")
+            if isinstance(node, dict) and "mergeStateStatus" not in node:  # PR_PROBE_FIELDS leaves it out
+                node["mergeStateStatus"] = (((e.get("cache") or {}).get("data")) or {}).get("mergeStateStatus")
             if f"p{i}" in failed or pr_fingerprint(node) != (e.get("cache") or {}).get("fp"):
                 if f"p{i}" in failed or not self.pending_counts_only(e, node):
                     if f"p{i}" not in failed and self.queued_pending(e):
