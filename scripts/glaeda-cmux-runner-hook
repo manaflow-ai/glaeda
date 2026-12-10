@@ -776,6 +776,9 @@ SIGNING_JOBS = (("nightly.yml", "promote-nightly-next"), ("nightly.yml", "build-
                 ("auto-resume-nightly-notarization.yml", "staple-stapled"),
                 ("auto-resume-nightly-notarization.yml", "publish"),
                 ("auto-resume-nightly-notarization.yml", "generate-deltas"),
+                # cmux sign-recovery-feeds (stacked on cmux#79011): the short keyed job that signs each stapled
+                # variant's Sparkle feed on the signer, so the staple jobs' Apple waits no longer hold the key.
+                ("auto-resume-nightly-notarization.yml", "sign-recovery-feeds"),
                 ("auto-resume-nightly-notarization.yml", "republish-deltas"),
                 ("release.yml", "build-sign-notarize"),
                 ("repair-v0-64-25-helper-rpaths.yml", "repair"), ("cmux-next-dev-daily.yml", "sign"))
