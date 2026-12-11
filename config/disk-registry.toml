@@ -74,3 +74,14 @@ path = "~/.local/state/glaeda/lan-fetch/objects"   # glaeda-lan-fetch's copies o
 owner = "glaeda-lan-fetch"
 regenerates = true       # fetched from the site's LAN cache host again
 budget_gib = 12          # glaeda-lan-fetch LOCAL_COPY_BYTES
+
+[[cache]]
+# Agent tools' own stores under ~/.cache that rebuild on their next run (land-judge/merge-hold classifier views and
+# etags, prism's store copies, base-red-excuse and guard-verdicts memos). Undeclared, they read as unclassified and
+# a pressure pass kept them all. Per-PR review clones and push clones are left out: one may hold a commit on no remote.
+name = "agent-tool-caches"
+path = ["~/.cache/merge-hold", "~/.cache/prism", "~/.cache/base-red-excuse", "~/.cache/guard-verdicts"]
+owner = "agent tools (land-judge, prism, base-red-excuse, agent-guards)"
+regenerates = true       # each tool refetches or recomputes on its next call
+budget_gib = 2
+min_gib = 0
