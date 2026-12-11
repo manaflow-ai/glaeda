@@ -57,6 +57,42 @@ GIB = 1024 ** 3
 STREAM = "{stream}"
 STREAM_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}")
 CACHE_NAME = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
+# A whole evict pass ends by PASS_BOUND_S (GLAEDA_DISK_REGISTRY_PASS_S overrides), half its hourly launchd interval: past
+# it the pass exits 124 and releases its lock, so the next pass runs. A pass stuck in a slow size walk on a loaded
+# machine otherwise holds the lock past its interval, and every later pass skips while the disk fills.
+PASS_BOUND_S = 1800.0
+
+
+class PassBound(Exception):
+    """An evict pass ran past PASS_BOUND_S."""
+
+
+def pass_bound_s() -> float:
+    try:
+        return max(0.1, float(os.environ.get("GLAEDA_DISK_REGISTRY_PASS_S") or PASS_BOUND_S))
+    except ValueError:
+        return PASS_BOUND_S
+
+
+@contextlib.contextmanager
+def bounded_pass(seconds: float) -> Iterator[None]:
+    """Raise PassBound in the main thread once SECONDS pass (SIGALRM); a no-op off the main thread."""
+    import signal
+    import threading
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+    def fire(_signum, _frame):
+        raise PassBound()
+    old = signal.signal(signal.SIGALRM, fire)
+    signal.setitimer(signal.ITIMER_REAL, seconds)
+    try:
+        yield
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, old)
+
+
 MAX_UNITS_PER_PASS = 8  # one pass deletes at most this many units; the next pass, an hour on, takes the rest
 DEFAULTS = {"evict": "lru", "idle_shrink_days": 3.0, "in_use_hours": 6.0}
 # [checker] (design section 3, read by glaeda-disk): undeclared growth past this many GiB on a volume is an alarm
@@ -433,6 +469,17 @@ def main(argv: list[str] | None = None) -> int:
         return 1 if any(p.alarm for p in plans) else 0
     enabled = os.environ.get(FLAG_ENV, "") == "1"
     apply = args.apply and enabled
+    bound = pass_bound_s()
+    try:
+        with bounded_pass(bound):
+            return evict_pass(args, registry, apply, enabled)
+    except PassBound:
+        print(f"glaeda-disk-registry: evict pass bound {bound:g} s reached; ended, lock released for the next pass",
+              file=sys.stderr)
+        return 124
+
+
+def evict_pass(args: argparse.Namespace, registry: Any, apply: bool, enabled: bool) -> int:
     with held_lock(LOCK_PATH) as locked:
         if not locked:
             print("glaeda-disk-registry: another evict pass holds the lock; skipped", file=sys.stderr)
