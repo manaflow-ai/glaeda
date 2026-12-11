@@ -194,8 +194,8 @@ class EvictTest(unittest.TestCase):
         self.assertEqual(len(left), 2, "one unit goes per pass at --max-units 1; the rest wait")
 
     def test_a_pass_past_its_bound_ends_and_frees_the_lock(self):
-        # cmux34 2026-12-10: one evict pass sat in a size walk (lstat) for 1 h 54 m under load 60 on 15 CPUs, past its
-        # hourly launchd interval, holding the lock so every later pass was skipped while the disk fell to 6 GiB free.
+        # A pass stuck in a slow size walk held the lock past its hourly interval, so every later pass skipped while
+        # the disk filled.
         def slow_plan(*_a, **_k):
             time.sleep(5)
             raise AssertionError("the pass bound did not end the pass")
