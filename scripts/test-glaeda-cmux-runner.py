@@ -14020,6 +14020,33 @@ class GateTest(unittest.TestCase):
             gate.child = mock.Mock(pid=1)
             self.assertIsNone(gate.low_disk(), "a listening nightly stays online")
 
+    def test_nightly_runner_volume_emergency_holds_then_recovers(self) -> None:
+        """A reserved runner's _diag can hit ENOSPC before a workflow or job-started can reclaim."""
+        for role in ("--nightly-runner", "--trusted-next-signing", "--dedicated-admit /admit.sh"):
+            with self.subTest(role=role):
+                write_hook(self.runner, f"exec python3 /hook job-started --min-free-gib 30 {role}\n")
+                gate = hook.Gate(self.runner, os.fspath(self.lock), "", self.state)
+                free = {"gib": 0.25}
+
+                def usage(path):
+                    # The host lock and the runner log may be on different volumes.
+                    gib = free["gib"] if os.fspath(path) == os.fspath(self.runner) else 100
+                    if gib is None:
+                        raise OSError("test: runner volume unavailable")
+                    return mock.Mock(free=int(gib * 1024**3))
+
+                with mock.patch.object(hook.shutil, "disk_usage", side_effect=usage), \
+                        mock.patch.object(gate, "evict_in_background") as reclaim, \
+                        mock.patch.object(gate, "evict_idle_in_background") as idle_reclaim:
+                    self.assertIn("NIGHTLY_DISK_EMERGENCY", gate.low_disk() or "")
+                    target = 30 if role.startswith("--dedicated-admit") else hook.admit_floor_gib(30, False)
+                    reclaim.assert_called_once_with(os.fspath(self.runner), target)
+                    idle_reclaim.assert_not_called()
+                    free["gib"] = 10.0
+                    self.assertIsNone(gate.low_disk(), "do not wait for the larger reserve")
+                    free["gib"] = None
+                    self.assertIsNone(gate.low_disk(), "an unreadable sample is not proof of a full disk")
+
     def test_a_disk_warning_is_bounded_and_never_uses_resume_hysteresis(self) -> None:
         write_hook(self.runner, "exec python3 /hook job-started --min-free-gib 30\n")
         gate = hook.Gate(self.runner, os.fspath(self.lock), "", self.state)

@@ -650,7 +650,11 @@ What `--apply` does:
      units while jobs queued (ci-dash, 2026-11-18: cmux17 lost 4.2 unit-hours to the disk floor in 30 minutes).
      job-started's whole disk phase (floor eviction, the disk ledger's turn, the pre-job target) shares the same
      30 s budget, down from 300 s. A running job is never stopped or frozen for disk; the nightly's own listeners,
-     dedicated builders, gateway runners and runners with no floor never wait.
+     dedicated builders, gateway runners and runners with no floor are exempt from ordinary disk holds.
+     A Nightly or dedicated listener with a configured floor holds new jobs only if its own runner volume is
+     measured below the existing 10 GiB hard floor (`NIGHTLY_DISK_EMERGENCY`). It starts normal background reclaim
+     then listens again at 10 GiB, not the larger reserve. An unreadable sample does not hold it, and a live job
+     is not stopped. This covers a worker dying while writing its diagnostic log before job-started can reclaim.
      One reading is no floor but a full disk: free disk under 10 GiB (`RUNNER_JOBS_FLOOR_GIB`, the
      controller's hard floor) plus one runner job's p95 (`glaeda-runner-job-disk.json`, 5.3 GiB: 15.3 GiB;
      `full_disk_gib`), or under the runner's own job peak when that is lower (a small runner's 8 GiB). That is the

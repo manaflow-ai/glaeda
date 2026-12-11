@@ -14616,8 +14616,8 @@ class Gate:
         to hold the listener (DISK_SHORT_HOLD) so the job went to a runner with room (cmux run 43119216549,
         2026-11-11: admitted at 19.8 GiB free, its fast tier's link stopped at ld errno=28 after 13 minutes), but a
         held listener idled its units while the jobs queued (cmux17, 2026-11-18: 4.2 unit-hours in 30 minutes); the
-        answer to a short disk is deleting more, sooner. The nightly's own listeners and a dedicated builder never
-        wait here (their jobs come first and keep their own reserve), nor a gateway runner (its thin cmux-ci clients
+        answer to a short disk is deleting more, sooner. The nightly's own listeners and a dedicated builder only
+        wait below the hard floor (their jobs come first and keep their own reserve), nor a gateway runner (its thin cmux-ci clients
         build elsewhere), nor a runner with no disk floor.
         """
         scope = runner_scope(self.runner_dir)
@@ -14641,9 +14641,21 @@ class Gate:
             if builder > 0 and builder + job_disk_gib() > floor:
                 floor = builder + job_disk_gib()
                 reserve = f" (the dedicated builder's {builder:g} GiB floor + {job_disk_gib():g} GiB for a job here)"
-        path = os.path.dirname(self.host_lock)
+        # Check the volume that the GitHub listener and Worker actually write to. A host-lock volume
+        # with room does not keep the runner's _diag writable if the two volumes differ.
+        reserved_runner = scope.dedicated or nightly_own or scope.trusted_nightly
+        path = os.fspath(self.runner_dir) if reserved_runner else os.path.dirname(self.host_lock)
         aim = self.suite_want_gib or 0.0  # SUITE_FIRST_HOLD: while a suite step's hold runs, reclaim aims at its want
         self.reap_eviction(path, floor)
+        if reserved_runner and scope.min_free_gib > 0:
+            # The ordinary reserve is advisory. At the controller's hard floor even runner startup
+            # can die before job-started runs (NEXT run 48744980205). Use the existing listener hold:
+            # it leaves a live Worker alone and lets healthy peers take new jobs.
+            if (free := free_or_none(path)) is not None and free < RUNNER_JOBS_FLOOR_GIB:
+                self.disk_short = None
+                self.evict_in_background(path, max(floor, RUNNER_JOBS_FLOOR_GIB, aim))
+                return (f"disk full: reserved runner volume under {RUNNER_JOBS_FLOOR_GIB:g} GiB; "
+                        "reclaiming before taking new work (NIGHTLY_DISK_EMERGENCY)")
         why = disk_refusal(path, floor)
         # The peak is read on its own, not only under the floor: a floor under one job's peak (--min-free-gib 30 with
         # GLAEDA_RUNNER_JOB_DISK_GIB=40, at 35 GiB free) must still start reclaim aimed at the peak.
