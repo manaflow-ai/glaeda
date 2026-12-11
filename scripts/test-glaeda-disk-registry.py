@@ -193,6 +193,27 @@ class EvictTest(unittest.TestCase):
         left = [name for name in ("feat", "link", "main") if os.path.lexists(self.root / name)]
         self.assertEqual(len(left), 2, "one unit goes per pass at --max-units 1; the rest wait")
 
+    def test_a_pass_past_its_bound_ends_and_frees_the_lock(self):
+        # cmux34 2026-12-10: one evict pass sat in a size walk (lstat) for 1 h 54 m under load 60 on 15 CPUs, past its
+        # hourly launchd interval, holding the lock so every later pass was skipped while the disk fell to 6 GiB free.
+        def slow_plan(*_a, **_k):
+            time.sleep(5)
+            raise AssertionError("the pass bound did not end the pass")
+        env = {k: v for k, v in os.environ.items() if k != reg.FLAG_ENV}
+        env[reg.FLAG_ENV] = "1"
+        env["GLAEDA_DISK_REGISTRY_PASS_S"] = "1"
+        err = io.StringIO()
+        started = time.monotonic()
+        with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(reg, "LOCK_PATH", str(self.lock)), \
+                mock.patch.object(reg, "plan", slow_plan), contextlib.redirect_stderr(err), \
+                contextlib.redirect_stdout(io.StringIO()):
+            code = reg.main(["--registry", str(self.registry), "--host", "h", "evict", "--apply", "--json"])
+        self.assertLess(time.monotonic() - started, 4)
+        self.assertEqual(code, 124)
+        self.assertIn("pass bound", err.getvalue())
+        with reg.held_lock(str(self.lock)) as locked:
+            self.assertTrue(locked, "the bounded pass must release the evict lock")
+
     def test_a_unit_used_since_the_plan_is_kept(self):
         cache = reg.parse({"schema": reg.SCHEMA, "cache": [{"name": "dd", "path": f"{self.root}/{{stream}}",
                                                             "owner": "t", "regenerates": True, "budget_gib": 0}]},
